@@ -1,4 +1,4 @@
-\section{Training and calibration objectives}
+\section{Training and Calibration Objectives}
 \label{app:objective}
 
 For prompt $m$ we sample $G$ responses from the current policy. We extract the boxed answer and score it with the task verifier, obtaining $a_{ms}\in[0,1]$ for response $s$. The format indicator $f_{ms}$ checks for a \texttt{<think>} block with a closing tag followed by a nonempty boxed answer. The reward and the advantage within a group are
@@ -23,7 +23,7 @@ The sum includes only valid tokens. Training uses $w^\Raw_{msk}=1$. For calibrat
 \end{equation}
 The sensitivity in \cref{eq:delta} uses the original and spatially averaged tokens after the visual merger. The second pass changes neither the number of visual tokens nor the response prefix. We compute both sets of log probabilities without tracking gradients. When all sensitivities vanish, the prompt contributes zero to the weighted estimate. We backpropagate the ordinary and weighted losses separately on the original inputs. The weighted gradient includes the divergence penalty and is used only to evaluate a step proposed by the ordinary gradient.
 
-\section{Local analysis of calibration}
+\section{Local Analysis of Calibration}
 \label{app:analysis}
 
 \paragraph{Dependence on the question.}
@@ -59,7 +59,7 @@ The same identity holds for the average of the two directions when both halves h
 
 For a frozen validation batch, hold prefixes, old probabilities, advantages and token weights fixed. If the gradient of this surrogate is $K_i$-Lipschitz along the step, the absolute error of the first-order loss decrease per weight is at most $K_i\|u_{i,B}\|^2/(2c_i)$ by Taylor's inequality. This concerns one step before parameter rounding. It gives no bound on the accuracy of the highest-scoring ticket after multiple policy updates.
 
-\section{Estimating and applying historical sensitivity}
+\section{Estimating and Applying Historical Sensitivity}
 \label{app:history}
 
 \paragraph{Policy sensitivity.}
@@ -94,7 +94,7 @@ The squared step in \cref{eq:cost} averages $u_{ik,B}^2$ over all calibration ba
 \end{equation}
 When costs vanish we omit their term. We require positive gain before subtraction and allow negative ranks. Each layer receives a share of the branch budget proportional to its eligible weight count. We round to whole channels and cap by the remaining budget. Ties follow channel order. A phase with no within-prompt contrast in answer scores or no positive gain returns an empty ticket. Format variation alone cannot qualify a phase.
 
-\section{Training schedule and sparse updates}
+\section{Training Schedule and Sparse Updates}
 \label{app:schedule}
 
 The fitting pool, the two calibration pools and the gate pool contain distinct image clusters. No gate score is available when a ticket is proposed. \Cref{alg:task} describes one task with $N$ retained steps and trial length $H=4$. The task-entry policy is the reference for every loss in the algorithm.
@@ -126,7 +126,7 @@ With an empty text ticket, the text reference remains fixed. If both tickets are
 
 For a gated feed-forward layer we select the corresponding rows of the gate and up projections and column of the down projection, with channel-specific input biases when present. The shared output bias stays frozen. Gradients may be computed on dense tensors. Only selected slices have FP32 master weights and AdamW moments. The optimizer uses \cref{eq:adam} at its first step, with subsequent moments updated at rates $0.9$ and $0.999$. Only the selected entries are written back to the BF16 model. We record the fraction whose BF16 values actually change, since a nonzero step on a master weight can disappear after rounding.
 
-\section{Evidence required by the paired test}
+\section{Evidence Required by the Paired Test}
 \label{app:gate}
 
 \begin{proof}[Proof of \cref{prop:gate}]
@@ -141,7 +141,7 @@ For $M>0$, summing over at most $M$ null candidates proves the result. The obser
 
 The bound applies to one task. It makes no simultaneous claim across a sequence of tasks or after revisiting a held-out pool. In particular, the margin on the sample mean is not a confidence bound on a population improvement of $0.5$ percentage points. Among qualifying candidates within $0.005$ of the best observed mean, we minimize $\sum_{i\in V'}c_i C_i$ for visual ticket $V'$. Remaining ties favor higher mean gain and then the raw ticket.
 
-\paragraph{A finite number of responses limits detection.}
+\paragraph{Finite-sample detection limits.}
 With $r$ binary answers per image per continuation, write $d_b=j_b/r$ for an integer $j_b$ between $-r$ and $r$. The net number of additional correct responses is $s=\sum_b j_b$. For $x=\beta/r$, convexity of $a\mapsto(1+x)^a$ places its graph above the extension of the secant through $a=0,1$ outside that interval. Thus $1+j_b x\le(1+x)^{j_b}$ for every integer $j_b$, including negative values. Multiplication gives
 \begin{equation}
  E\le \tfrac14\sum_{\beta}(1+\beta/r)^s .
@@ -165,7 +165,7 @@ Images & Draws per image & Candidates & Extra correct answers & Gain (percentage
 \end{tabular}
 \end{table}
 
-\section{Diagnostic experiments}
+\section{Diagnostic Experiments}
 \label{app:pilot}
 
 \paragraph{Shared starting point.}
@@ -206,7 +206,7 @@ For longer runs, we prespecify a two-by-two subset containing the original choic
 \paragraph{Uncertainty.}
 We resample image clusters jointly across methods and checkpoints, repeating the selection of comparison candidates within each resample. We analyze the two transitions separately. For a prespecified comparison, two-sided 97.5\% intervals on each of the two differences give at least 95\% joint coverage if each interval attains its nominal coverage. A match requires the interval for the learning difference to lie within $[-0.005,0.005]$. An improvement requires at least one percentage point more learning or less forgetting, with at most half a point of deterioration on the other measure, using the unfavorable interval endpoints. Image resampling conditions on the fitted runs, so we report seed variation separately. With a paired standard deviation of 0.1 and 128 clusters, even a nominal 95\% normal interval has a half-width of about 1.73 points. The pilot may therefore be unable to establish equivalence.
 
-\section{Sequence evaluation and implementation}
+\section{Sequence Evaluation and Implementation}
 \label{app:protocol}
 
 \begin{table}[ht]

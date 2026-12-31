@@ -2,7 +2,7 @@
 
 ---
 
-## 1. Bối cảnh & Research Gap (Vì sao bài toán này khó?)
+## 1. Bối cảnh & Research Gap: Bất đối xứng trong Continual VLM RLVR
 
 Trong Continual Learning (CL) không lưu dữ liệu cũ (*replay-free*) cho VLM dưới RLVR, một thực hành rất phổ biến là **đóng băng (freeze) toàn bộ ViT** và chỉ huấn luyện LLM, bởi vì mở ViT theo cách thông thường gây quên (*catastrophic forgetting*) nặng hơn rất nhiều so với chỉ cập nhật LLM.
 
@@ -18,7 +18,7 @@ khi đi sâu vào các nghiên cứu mà huấn luyện CL cho VLM thì tồn t�
 
 ---
 
-## 2. Định vị vùng cần tinh chỉnh trên Vision (Sửa ở đâu để ít gây quên?)
+## 2. Định vị vùng cần tinh chỉnh trên Vision: Các kênh MLP cục bộ
 
 Từ cấu trúc của VLM, không cần và không nên mở toàn bộ ViT hay khối chiếu:
 * **Khóa cứng vĩnh viễn** `patch_embed`, toàn bộ `ViT Self-Attention` và `Projector/Merger` để giữ nguyên cách trộn không gian toàn cục và hệ quy chiếu align ảnh–ngôn ngữ đã học từ pretrain.

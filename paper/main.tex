@@ -3,7 +3,7 @@
 \newcommand{\theHalgorithm}{\arabic{algorithm}}
 \usepackage{icml2027}
 \usepackage[T1]{fontenc}
-\usepackage{amsmath,amssymb,mathtools,amsthm,tikz}
+\usepackage{amsmath,amssymb,mathtools,amsthm}
 \usepackage[capitalize,noabbrev]{cleveref}
 \newtheorem{proposition}{Proposition}
 \newcommand{\E}{\mathbb{E}}
@@ -32,22 +32,39 @@ We show how an update can affect earlier answers without changing the current re
 
 \section{Introduction}
 
-A model trained to answer questions about photographs may later need to solve geometry problems from diagrams. When earlier images are no longer available, the model must acquire this skill without rehearsing the old one. Reinforcement learning with verifiable rewards (RLVR) lets the model learn from the correctness of its answers and can reduce forgetting relative to supervised fine-tuning \citep{lai2026rft}. Another way to limit interference is to update only a small subset of parameters, often called a \emph{ticket} \citep{frankle2019lottery,zhang2024gps}. Choosing the entire ticket in the language decoder leaves the pretrained visual features intact.
+In practical deployments, vision-language models (VLMs) must continually adapt to emerging visual domains and reasoning tasks when memory, privacy, or licensing constraints prohibit storing historical data.
+Optimizing shared parameters directly on new tasks overwrites previously acquired representations and causes catastrophic forgetting, whereas overly restrictive updates limit new-task acquisition.
+This tension defines replay-free continual learning for VLMs under three simultaneous objectives: acquiring new visual and reasoning capabilities, preserving performance across all earlier tasks without data replay, and maintaining a single unified model that operates without task identifiers at inference.
+Existing replay-free methods address forgetting through historical sensitivity regularization \citep{kirkpatrick2017ewc,luo2026cpo} or by confining updates to a sparse parameter subset, termed a \emph{ticket} \citep{frankle2019lottery,zhang2024gps}.
+Pairing sparse ticket adaptation with reinforcement learning with verifiable rewards (RLVR) is particularly well suited to this setting: RLVR naturally mitigates forgetting relative to supervised fine-tuning \citep{lai2026rft}, while freezing weights outside the selected ticket isolates updates from the remainder of the network.
 
-Consider a triangle with two angles marked $58^\circ$ and $72^\circ$ (\cref{fig:overview}). A decoder that reads $68^\circ$ in place of $58^\circ$ can carry out the subtraction perfectly and still give the wrong answer. Training the decoder may correct the error if the visual representation distinguishes the two digits. If the two labels produce identical representations in otherwise identical diagrams, no decoder can tell them apart. We would then need to update the encoder. Yet the encoder represents the entire diagram before it knows which question will be asked. The reward for finding the third angle says little about whether the model can still locate a dot at one vertex.
+In continual RLVR for VLMs, standard practice freezes the vision encoder (ViT) entirely and allocates the full update budget to the language decoder (LLM).
+Keeping the vision encoder fixed preserves stability because updating ViT parameters alongside the decoder routinely triggers severe degradation on prior tasks.
+Even when a ViT has been extensively pretrained and aligned with language, however, its fixed representation can lack sufficient separation for specialized local visual distinctions required by a newly arriving task.
+When distinct visual details collapse to nearly identical encoder representations, no purely linguistic update in the decoder can separate them, imposing a hard plasticity ceiling.
+Our goal is to enable selective, replay-free vision adaptation that overcomes this ceiling on visually demanding tasks while retaining the stability of a frozen encoder.
 
-\input{overview}
+Prevailing continual multimodal approaches treat forgetting uniformly across branches or select parameters from a single pass of raw rollout gradients at task entry.
+Such treatment overlooks a structural asymmetry between the vision and language branches under RLVR.
+On the one hand, the vision branch requires the most stringent parameter selection: the ViT encodes dense visual information independently of the prompt into representations shared by every downstream task, whereas any new task supervises only a narrow slice of that content.
+Unselective visual updates shift unqueried feature dimensions and induce broad cross-task forgetting.
+On the other hand, the vision branch receives the least reliable calibration signal.
+Because reasoning chains and verifiable rewards reside at the text output, gradients must backpropagate through all language decoder layers and the multimodal projector before reaching the ViT, incurring attenuation and accumulated variance.
+Moreover, within a long reasoning completion, only a small subset of text tokens actively accesses the visual representation; the remaining linguistic tokens still leak gradient noise through attention, diluting the true visual signal and depressing the signal-to-noise ratio (SNR).
+Under adaptive optimizers such as Adam \citep{kingma2015adam}, low-SNR gradients are still normalized into substantial random-walk updates that drift shared visual features while yielding negligible learning progress.
+Because every reward gradient passes through the decoder's current visual reading behavior, initial gradients also fail to distinguish channels preserving prior features from latent channels that become informative only after the decoder adapts.
+Structurally, inside a pretrained ViT, patch embeddings, self-attention layers, and the projector govern global spatial mixing and cross-modal alignment, whereas localized visual features are modularly organized across feed-forward MLP channels \citep{geva2021transformer}.
+Freezing the entire encoder forfeits localized adaptation in these MLP channels, while naive unfreezing or single-pass calibration opens noisy channels before the decoder adjusts its visual reading and without regulating representation drift.
+Exploiting this modular channel structure therefore requires decoupling adaptation and calibration across the two modalities.
 
-To choose a visual ticket, we could rank channels by the reward gradients from a few sampled answers, or rollouts. This approach faces a mismatch between what the encoder represents and what the answers reveal. A text update can change the way the decoder reads a diagram while leaving the diagram's representation intact. A visual update can change the input available to every question about that diagram. Yet the only reward signal reaching the encoder passes through the decoder's current reading of the image. Even in a long solution, only a few tokens may depend on the printed angles. A small gradient could belong to a channel that preserves the dot or to one that could help distinguish the digits once the decoder learns where to look. The branch that calls for the most selective updates may therefore offer the least reliable evidence for choosing them.
-
-To decide which channels to train, we separate the evidence that a change could improve an answer from the evidence that it could disturb a shared feature.
+Guided by this analysis, we introduce Modality-Aware Ticket Calibration (MATC) with three linked contributions:
 \begin{itemize}
-\item We show how the decoder can hide both the value and the cost of a visual update from rollout gradients.
-\item We score visual channels using the tokens most sensitive to image detail and estimates of how an update would affect earlier responses and visual features.
-\item We introduce a text-first schedule that retains a visual ticket only if joint training outperforms continued decoder training in a paired test.
+\item We formalize the observability asymmetry at the vision-language interface and adaptive-step noise dynamics to explain how standard rollout gradients conceal both the value and the forgetting risk of visual updates.
+\item Building on this diagnosis, we formulate modality-specific scoring criteria for vision MLP channels that combine visually sensitive token gradients with a dual replay-free cost capturing both historical policy sensitivity and visual representation sensitivity.
+\item Using these criteria, we design a text-first staged allocation schedule with a paired selective gate that opens visual tickets only when joint training achieves verified accuracy gains over continued decoder training, and otherwise retains a frozen encoder.
 \end{itemize}
 
-\section{Related work}
+\section{Related Work}
 
 \paragraph{Retention across tasks.}
 One way to limit forgetting is to estimate which weights matter to earlier predictions \citep{kirkpatrick2017ewc,hwang2026dowser}. In continual RLVR, \citet{lai2026rft} study how the choice of training objective affects retention, and \citet{lou2026rapo} incorporate retention into reinforcement fine-tuning. A visual feature can be highly sensitive to a weight change even if none of the questions seen so far required it. We therefore estimate sensitivity at the output of the encoder as well as at the output of the policy.
@@ -58,7 +75,7 @@ The imbalance between the information in an image and in its description has bee
 \paragraph{Selecting trainable parameters.}
 Pruning can reserve separate weights for successive tasks \citep{mallya2018packnet}. Gradient-based selection instead identifies weights suited to the data at hand \citep{zhang2024gps}. In our setting the gradients used for selection change as the decoder learns. Adapting a prediction head before fine-tuning a backbone can reduce feature distortion \citep{kumar2022lpft}. We use this interval to obtain a new estimate of which visual channels to update and retain the frozen encoder as a competing choice throughout the comparison.
 
-\section{Problem setting}
+\section{Problem Setting}
 \label{sec:setting}
 
 We train one model on a sequence of tasks. Each task supplies images, questions and an answer verifier. Only the current task's training data are available during adaptation. After each task we keep the weights and accumulated sensitivity estimates. At inference the same model answers all questions without a task identifier.
@@ -74,27 +91,27 @@ A ticket consists of complete hidden channels in the feed-forward layers of eith
 
 MATC uses the same GRPO optimizer throughout training. At the beginning of a task, the decoder learns with the encoder fixed. We then sample fresh answers to select visual channels. The choice depends on what the decoder can now read, how much a proposed update could change the image representation, and whether training the two branches together actually improves answers.
 
-\subsection{What rollout gradients can miss}
+\subsection{Blind Spots and Adaptive Drift in Rollout Gradients}
 \label{sec:blind}
 
-In the triangle example, changing the representation of the dot might affect an earlier question without changing the computed angle. To see which changes a rollout can reveal, fix the image and question. Let $J_\ell(Z,x)$ be expected reward given the visual tokens, and write $e_\ell=\nabla_Z J_\ell(Z,x)$ for the direction in which changing those tokens would improve reward. For visual channel $i$, its Jacobian $D_i=\partial Z_v(I)/\partial v_i$ tells us how a small update $u_i$ moves these tokens. The first-order reward change is
+To determine which effects of a visual update are observable from rollout gradients, fix an image-question pair $(I, x)$. Let $J_\ell(Z,x)$ denote expected reward as a function of the visual tokens, and write $e_\ell=\nabla_Z J_\ell(Z,x)$ for the reading direction in which perturbing those tokens improves reward under decoder state $\ell$. For visual channel $i$, its Jacobian $D_i=\partial Z_v(I)/\partial v_i$ describes how a small parameter update $u_i$ perturbs the visual tokens. To first order, the resulting reward change is
 \begin{equation}
   \Delta J_\ell \simeq e_\ell^\top D_i u_i .
   \label{eq:readout}
 \end{equation}
-Thus the current question reveals only one projection of the change in the image representation.
+Current-task supervision therefore observes only a single projection of the visual feature perturbation along $e_\ell$.
 
-For illustration, let two coordinates describe the angle label and the dot. Suppose the reward gradients for the angle and dot questions are $(1,0)$ and $(0,1)$, respectively. A change $(0,b)$ is invisible to the angle question and changes expected reward for the dot by $b$ to first order. The sign of $b$ is unconstrained. This example explains how forgetting can escape detection even on the same image. It also explains why measuring feature drift alone cannot establish forgetting.
+Any component of $D_i u_i$ orthogonal to $e_\ell$ satisfies $e_\ell^\top D_i u_i = 0$ and remains invisible to the current reward. If an earlier task reads the visual representation along a distinct direction $e_{\mathrm{old}}$ that is not orthogonal to $D_i u_i$, however, the same update induces a nonzero first-order reward shift $e_{\mathrm{old}}^\top D_i u_i$ on prior predictions (\cref{app:analysis}). Because the sign of this shift is unconstrained by current supervision, forgetting can occur along unqueried visual directions even on the same image distribution, while feature drift magnitude alone bounds exposure rather than certifying harm.
 
-The same blind spot can conceal an opportunity to learn. Suppose the decoder initially ignores the printed digits. With vision frozen, $D_i$ stays fixed for a given image. If the decoder changes from $\ell_0$ to $\ell_*$, the change in the visual gradient is exactly
+The same projection creates an inverse blind spot for learning. When the initial decoder state $\ell_0$ does not attend to newly relevant visual details, $e_{\ell_0}$ lies nearly orthogonal to $D_i$ and suppresses the channel's initial gradient. Holding the encoder fixed while updating the decoder from $\ell_0$ to $\ell_*$ leaves $D_i$ unchanged on a given image, so the resulting change in the visual gradient is exactly
 \begin{equation}
  \nabla_{v_i}J_{\ell_*}-\nabla_{v_i}J_{\ell_0}
      =D_i^\top(e_{\ell_*}-e_{\ell_0}).
  \label{eq:change}
 \end{equation}
-A decoder that learns to consult the labels can expose a channel that initially received little gradient. Rescaling the initial gradient cannot recover a missing direction. If the decoder never consults the labels, waiting alone will also fail.
+Adapting the decoder's reading behavior can therefore expose useful visual channels that received negligible gradient at task entry. Rescaling initial gradients cannot recover a missing direction in $e_{\ell_*} - e_{\ell_0}$, whereas waiting alone also fails if decoder adaptation never shifts attention toward the relevant visual cue.
 
-Even when a useful direction is visible in expectation, it can be hard to estimate from a few rollouts. The printed angles may matter when the model transcribes them. Once they appear in the prefix, much of the remaining arithmetic can proceed from text. Gradients from these later tokens still pass through the decoder and projector. If these contributions fluctuate around zero, they can obscure the few consistent ones. The decoder and projector can also attenuate some directions more than others. We measure both the scale and the reproducibility of these gradients in E2.
+Even when a useful visual direction is nonzero in expectation, estimating it from a small set of rollouts remains unreliable. In multi-step reasoning, visual details typically govern only a small fraction of generated tokens where the model extracts evidence from the image; once that evidence enters the text prefix, subsequent steps proceed largely from linguistic context. Gradients from every completion token nonetheless backpropagate through the full decoder and projector into the encoder. Zero-mean fluctuations from non-visual tokens dilute the consistent visual signal, while layer-wise attenuation across the decoder further degrades SNR. We measure both the scale and reproducibility of these gradients in E2.
 
 Small, noisy gradients need not produce small steps under adaptive normalization \citep{kingma2015adam}. For illustration, consider independent scalar gradients with mean $\mu$ and variance $\sigma^2$, each divided by its population root mean square. Write $\rho=\mu^2/(\mu^2+\sigma^2)$ for the fraction of the second moment due to the mean. After $n$ steps of size $\eta$, the displacement $U_n$ satisfies
 \begin{equation}
@@ -103,17 +120,17 @@ Small, noisy gradients need not produce small steps under adaptive normalization
 \end{equation}
 As $\mu$ tends to zero at fixed positive variance, expected first-order progress vanishes while mean squared displacement approaches $n\eta^2$. This calculation isolates the effect of normalization. Actual Adam updates have memory, and their effect on old answers depends on the directions they move (\cref{app:analysis}). We therefore estimate the usefulness of a step and its potential to disturb visual features separately.
 
-\subsection{Scoring visual channels}
+\subsection{Visual Channel Scoring}
 \label{sec:score}
 
-In the triangle example, the tokens that transcribe the angles may tell us more about which visual channels to train than the tokens that perform the subtraction. Identifying these tokens by hand would require a new rule for each task. Instead, we measure how much the probability of each generated token changes when we remove spatial variation from the image representation.
+Because only a small subset of generated tokens directly queries spatial image content, those positions carry stronger evidence for selecting visual channels than tokens performing purely linguistic continuation. Rather than relying on task-specific heuristics to identify visually grounded positions, we measure how strongly each token's likelihood reacts when spatial detail is removed from the visual representation.
 
-For a sampled token $y_k$, let $p_k(Z)$ denote its probability given the question and the same prefix $y_{<k}$. Replace every visual token by the mean of the tokens for that image, yielding $\bar Z$. We measure sensitivity by
+For a sampled token $y_k$, let $p_k(Z)$ denote its probability given the question and the fixed prefix $y_{<k}$. Replacing every visual token with the spatial mean across tokens of that image yields $\bar Z$, and we measure token-level visual sensitivity by
 \begin{equation}
  \delta_k=\left|\log p_k(Z)-\log p_k(\bar Z)\right|.
  \label{eq:delta}
 \end{equation}
-Holding the prefix fixed matters. If the model has already written $58^\circ$, the subtraction can remain probable under either input. Regenerating the prefix would mix this effect with errors made while reading the label.
+Conditioning on the fixed prefix $y_{<k}$ is essential. Once visual evidence has already been transcribed into earlier tokens, subsequent linguistic reasoning remains probable under both $Z$ and $\bar Z$, producing a small $\delta_k$. Regenerating the prefix would instead confound later reasoning steps with upstream visual transcription errors.
 
 The mean retains some global information, and the decoder may react to an unfamiliar input. We therefore use $\delta_k$ as a weight in a second estimate of gain and keep the ordinary estimate as an alternative. We clip and normalize the weights within each prompt, then hold them fixed during differentiation (\cref{app:objective}). Both estimates evaluate the same proposed training step.
 
@@ -126,10 +143,10 @@ An update computed from a noisy gradient tends to look useful on that same sampl
 \end{equation}
 For a fixed channel and independent, identically distributed batches, this score is unbiased for the first-order decrease per weight in the corresponding loss on fresh data (\cref{app:analysis}). In particular, a gradient with zero mean contributes zero expected gain even if its samples have large norms. Selection among many channels can still favor a noisy estimate.
 
-The distinction between the two gains matters when the raw gradients from reading a label and from later reasoning partly cancel. Weighting can reveal that the proposed step helps with the label. If the ordinary optimizer proposes no movement at all, both scores are zero. Visual weighting can change the ranking only where training can already move the channel.
+The distinction between the two gain estimates matters when gradients from visually grounded tokens and noisy gradients from subsequent linguistic tokens partially cancel in the unweighted sum. Token weighting reveals channels where the ordinary training step consistently improves visually grounded predictions. If the ordinary optimizer proposes no movement at all, both scores vanish, so visual weighting reorders only channels that training can actually move.
 
 \paragraph{Cost to earlier tasks.}
-The two questions about the triangle suggest two sources of evidence about what to preserve. If earlier questions concerned the dot, their response probabilities may have been sensitive to the channel we are about to change. We store that sensitivity as a diagonal policy Fisher estimate $\Omega^\pi$ \citep{kirkpatrick2017ewc}. If none of the questions concerned the dot, the same change could still move its visual representation. We also store the average sensitivity $\Omega^Z_i$ of the normalized visual tokens to channel $i$, measured before the decoder reads them.
+The interface decomposition in \cref{sec:blind} identifies two complementary replay-free signals for limiting cross-task interference. First, if a channel strongly influences response distributions on previously learned tasks, that behavioral sensitivity is captured by the accumulated diagonal policy Fisher estimate $\Omega^\pi$ \citep{kirkpatrick2017ewc}. Second, even along visual directions never queried by earlier questions, perturbing a channel can distort the shared encoder representation. We therefore also accumulate the mean sensitivity $\Omega^Z_i$ of normalized visual tokens with respect to channel $i$, measured directly at the encoder output before language decoding.
 
 We charge more for moving weights with higher sensitivity. Let $\widehat u_{ik}^2$ be the mean squared proposed step for coordinate $k$ across calibration batches. The cost per weight is
 \begin{equation}
@@ -142,7 +159,7 @@ where $V$ is the set of eligible visual channels. For a text channel the visual 
 
 Within each branch, we put gain and cost on comparable scales by dividing each by its positive median. We rank channels with positive gain by scaled gain minus scaled cost, subject to layer budgets. Applying this rule separately to the two gains yields a \emph{raw ticket} and a \emph{weighted ticket} for vision. Only the raw score is needed for text.
 
-\subsection{Text-first training and paired selection}
+\subsection{Text-First Training and Paired Selection}
 \label{sec:schedule}
 
 At task entry, we select a text ticket $L$ and train it for the first $15\%$ of the task, rounding up. The encoder remains frozen. This lets the decoder learn from distinctions already present in the image. We keep these updates and use new rollouts at the resulting checkpoint to select the visual tickets. Each branch may train at most $0.5\%$ of the combined eligible parameter count.
@@ -165,36 +182,36 @@ For each such candidate, every factor in \cref{eq:gate} has expectation at most 
 
 The gate has limited power on small samples. With two candidates, 128 images and two draws per image, even the most favorable pattern of wins requires 12 additional correct answers out of 256. With 512 images and four draws, it requires 21 out of 2,048 (\cref{app:gate}). A closed gate can therefore reflect weak evidence for a real gain. The test covers current accuracy at the trial endpoint. Retention and later gains require separate evaluation.
 
-\section{Evaluation design}
+\section{Evaluation Design}
 \label{sec:experiments}
 
 The analysis permits two failures that have different empirical consequences. A useful visual ticket might cause more forgetting than a text ticket that learns just as much. Alternatively, a good visual ticket might exist but receive a low score from the initial rollouts. We design three experiments to distinguish these cases before evaluating the full sequence. We describe a prospective evaluation. Benchmark results are pending.
 
-\subsection{Two transitions between tasks}
+\subsection{Two-Task Transitions}
 
 We use GQA \citep{hudson2019gqa} followed by Geometry3K \citep{lu2021geometry3k} to study the transition from photographs to diagrams. We repeat the comparison from PathVQA \citep{he2020pathvqa} to Super-CLEVR \citep{li2023superclevr}, where the new task calls for reasoning about combinations of attributes. This second transition tests whether a finding extends beyond reading printed symbols.
 
 For each transition, we start all comparisons from the same model trained on the earlier task. We measure \emph{Learn} as the increase in new-task accuracy and \emph{Forget} as the decrease in old-task accuracy at the same checkpoint. Only an independent evaluator sees old images. Before interpreting a drop as visual forgetting, we check how well the model answered old questions and how much accuracy fell when we shuffled their images. We impose no such requirement on the new task. An initially ignored image is precisely the case in which calibration could fail.
 
-\subsection{E1. Forgetting at matched learning gains}
+\subsection{E1: Forgetting at Matched Learning Gains}
 
 An encoder that learns more may also forget more. To isolate the effect of choosing a branch, we match the number of trainable weights and compare vision-only and text-only tickets at the same positive learning gain. We select checkpoints on one image split and verify the match on a second split before measuring forgetting on old images. If the two branches never reach comparable gains, the comparison remains unresolved.
 
-The triangle example suggests a more specific test. For images with several questions, we hold out a question about another detail. We compare its accuracy loss with that of a question about the trained detail, then compare this difference across branches. This test uses existing annotations where available. Drift in the visual tokens without a corresponding loss of accuracy would provide little evidence for greater forgetting.
+The orthogonal decomposition in \cref{sec:blind} motivates a sharper test on shared images. For images associated with multiple distinct questions, we hold out a question probing an unqueried visual detail, compare its accuracy drop with that of a question targeting the trained detail, and contrast this gap across branches. This test uses existing annotations where available. Drift in the visual tokens without a corresponding loss of accuracy would provide little evidence for greater forgetting.
 
-\subsection{E2. Visual tickets missed by rollouts}
+\subsection{E2: Visual Tickets Missed by Initial Rollouts}
 
 A small gradient matters for selection only if it leads us to pass over a useful update. We fix five candidate tickets per branch and run every pairing for four steps at task entry and again after text adaptation. For a given text ticket, the benefit of a visual ticket is the accuracy of the pair minus that of the same text ticket trained alone. We reverse the roles to measure the benefit of text. This permits a direct comparison of ranking quality across branches.
 
 We first compare the initial gradient rankings with measured benefits at task entry. We then use the \emph{same post-adaptation trials} to evaluate both the initial and refreshed rankings. This holds the prediction target fixed while changing the time of calibration. Finally, we compare raw and weighted gain at the same checkpoint. A gain over the initial ranking alone could be explained entirely by waiting for the decoder to adapt.
 
-\subsection{E3. Consequences of a missed ticket}
+\subsection{E3: Consequences of a Missed Ticket}
 
 For each ticket missed in E2, we measure how accuracy on the earlier task changes when we train it. We follow the ticket through scoring, the cost penalty and the gate. A ticket that improves geometry at the expense of visual question answering has a different cost from one that improves geometry and preserves earlier answers. We continue a prespecified subset of rejected alternatives to the task endpoint in a separate evaluation to check for benefits that take longer than four steps to emerge.
 
 Comparing two candidates with a single raw ticket would give MATC an extra chance to find a good update. To isolate the value of token sensitivity, the main control proposes two raw tickets from independent samples after the same text updates. We match the trial budget and gate, and account for the extra computation of token weighting. A tie with this control would weaken the case for using visual weights even if both methods outperform calibration at task entry. \Cref{app:pilot} specifies the comparisons and the uncertainty criteria.
 
-\subsection{Continual learning over seven tasks}
+\subsection{Continual Learning over Seven Tasks}
 
 We use Qwen2.5-VL-7B-Instruct \citep{bai2025qwen25vl} for the full sequence and the 3B model for the two diagnostic transitions. We follow the order of \citet{lai2026rft}, starting with ScienceQA \citep{lu2022scienceqa}, TextVQA \citep{singh2019textvqa} and VizWiz \citep{gurari2018vizwiz}, then GQA, Geometry3K, PathVQA and Super-CLEVR. We evaluate all tasks before training and after each task. Besides final accuracy, we report how much each task improved when learned and how much of that improvement remained at the end. A low forgetting score is hard to interpret if the model learned little in the first place.
 
@@ -204,11 +221,11 @@ We repeat the evaluation on the MRCL sequence \citep{luo2026cpo} from the origin
 
 \section{Discussion}
 
-An answer of $40^\circ$ instead of $50^\circ$ is consistent with two different errors. The decoder may misread a clearly encoded $58^\circ$, or the encoder may fail to distinguish it from $68^\circ$. MATC gives the decoder time to correct the first error before testing whether a visual update helps with the second. If the decoder never attends to the printed angle, the model may keep producing plausible arithmetic from the wrong number. Both ticket scores would then depend on answers that contain little evidence about the error.
+An incorrect answer on a multimodal reasoning task can arise from two distinct failures: the decoder may misread a visual feature that is already well separated, or the encoder itself may fail to distinguish the required visual detail. MATC separates these two sources of error by giving the decoder an initial adaptation phase to resolve readout errors before testing whether unfreezing visual channels provides additional benefit. If the decoder still fails to direct attention toward the decisive visual evidence, however, the model can continue generating linguistically coherent reasoning grounded in incorrect visual premises, leaving both raw and weighted ticket scores constrained by the signal quality of the rollouts.
 
 There is a corresponding limit on what can be protected without replay. The sensitivity estimates describe images the model has seen, and they lose information about how channels interact. A proposed change may preserve a sampled representation while damaging an unseen one. The paired test can screen out some unhelpful updates on the new task, but only the joint measurement of learning and forgetting can establish whether the added selectivity is worthwhile.
 
-\section*{Impact statement}
+\section*{Impact Statement}
 A model that retains its average accuracy may still lose the ability to read a particular kind of image. This matters for assistive visual questions and for medical images in the evaluation. Per-task losses should be disclosed before considering use in either setting. The gate observes only current-task examples and cannot certify performance in an earlier application.
 
 \bibliography{references}
