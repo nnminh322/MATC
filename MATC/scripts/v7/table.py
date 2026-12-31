@@ -49,6 +49,7 @@ KEYS = (
     "micro_tokens",
     "eval_repetition_penalty",
     "rtx96",
+    "short_mrcl",
 )
 METRICS = ["MFT", "MFN", "MTA", "Learn", "Forget", "FM"]
 
@@ -84,6 +85,7 @@ def compare(paths, out=None):
             "engine": "hf",
             "eval_repetition_penalty": 1.0,
             "rtx96": False,
+            "short_mrcl": False,
             "bucket": False,
             "eager": False,
             "world_size": 1,
@@ -100,8 +102,14 @@ def compare(paths, out=None):
                 f"Protocols differ for {path}: {[k for k in settings if ref[k] != settings[k]]}"
             )
         seed = c["seed"]
+        if c["short_mrcl"] and any(
+            (v is None) != (j >= i)
+            for i, scores in enumerate(r["accuracy"])
+            for j, v in enumerate(scores)
+        ):
+            raise ValueError(f"Invalid seen-task matrix: {path}")
         if any(
-            abs(x - y) > 1e-6
+            (x is None) != (y is None) or (x is not None and abs(x - y) > 1e-6)
             for x, y in zip(
                 initial.setdefault(seed, r["accuracy"][0]),
                 r["accuracy"][0],
@@ -130,20 +138,26 @@ def compare(paths, out=None):
         row(["---"] + ["---:"] * (len(header) - 1)),
     ]
     avg = statistics.mean
-    lines.append(
-        row(
-            ["Zero-shot"]
-            + [100 * avg(x[j] for x in initial.values()) for j in range(len(tasks))]
-            + [None] * 8
+    if not c["short_mrcl"]:
+        lines.append(
+            row(
+                ["Zero-shot"]
+                + [100 * avg(x[j] for x in initial.values()) for j in range(len(tasks))]
+                + [None] * 8
+            )
         )
-    )
     ours = None
     for name, g in groups.items():
         last = [
             100 * avg(v["accuracy"][-1][j] for v in g.values())
             for j in range(len(tasks))
         ]
-        vals = [avg(v["percent"][k] for v in g.values()) for k in METRICS]
+        vals = [
+            None
+            if c["short_mrcl"] and k == "Learn"
+            else avg(v["percent"][k] for v in g.values())
+            for k in METRICS
+        ]
         if name == "matc":
             ours = [f"MATC (ours, {sum(settings['retained'])} steps)"] + last + vals[:3]
         opened = avg(
@@ -182,7 +196,8 @@ def compare(paths, out=None):
 
             diff = deltas("MFN")
             gain, ret, learn, forget = [
-                avg(deltas(k)) for k in ("MFN", "MTA", "Learn", "Forget")
+                None if c["short_mrcl"] and k == "Learn" else avg(deltas(k))
+                for k in ("MFN", "MTA", "Learn", "Forget")
             ]
             counts = "/".join(
                 map(
@@ -205,7 +220,9 @@ def compare(paths, out=None):
                         forget,
                         counts,
                         "WIN" if gain > 0 else "LOSS" if gain < 0 else "TIE",
-                        "WIN"
+                        "—"
+                        if learn is None
+                        else "WIN"
                         if win(learn, forget)
                         else "LOSS"
                         if win(-learn, -forget)
@@ -250,13 +267,15 @@ def live(out, tasks, matrix, reports):
         row(["---"] + ["---:"] * (len(header) - 1)),
     ]
     for i, vals in enumerate(matrix):
+        if not i and all(x is None for x in vals):
+            continue
         lines.append(
             row(
                 [tasks[i - 1] if i else "Zero-shot"]
-                + [x * 100 for x in vals]
+                + [None if x is None else x * 100 for x in vals]
                 + [
                     100 * statistics.mean(vals[:i]) if i else None,
-                    100 * statistics.mean(vals),
+                    100 * statistics.mean(vals) if None not in vals else None,
                     reports[i - 1]["winner"] if i else None,
                 ]
             )

@@ -116,6 +116,11 @@ def arguments(argv=None):
             s.add_argument("--" + flag, type=integer)
         s.add_argument("--engine", choices=["hf", "vllm"], default="hf")
         s.add_argument(
+            "--short-mrcl",
+            action="store_true",
+            help="32/48 steps, seen-task evaluation. Only the mrcl_15h.sh launcher sets a wall limit.",
+        )
+        s.add_argument(
             "--rtx96",
             action="store_true",
             help="MRCL 4B reduced budget: 300/400 steps, 96 concurrent sequences, 18 GiB KV per GPU",
@@ -174,6 +179,10 @@ def arguments(argv=None):
     full = a.profile == "full"
     if full and a.benchmark != "mrcl":
         p.error("full is the MRCL protocol. Use --benchmark mrcl")
+    if a.short_mrcl:
+        a.rtx96 = True
+        if a.diagnostics or a.diag_images or a.method == "dense":
+            p.error("Short MRCL requires a sparse method without extra probes")
     if a.rtx96 and (not full or a.engine != "vllm" or a.steps or a.epochs is not None):
         p.error("--rtx96 requires MRCL full, vLLM and its own task schedule")
     if a.eval_repetition_penalty is not None and (
@@ -263,6 +272,8 @@ def arguments(argv=None):
         p.error("Allow enough steps for the text stage and the whole trial")
     if a.command == "train":
         suffix = "-sample" if a.sample else "-rtx96" if a.rtx96 else ""
+        if a.short_mrcl:
+            suffix = "-short-mrcl"
         if a.diagnostics:
             suffix += "-diag"
         a.output_dir = (
@@ -278,6 +289,8 @@ def schedule(a, n, task=None):
     if getattr(a, "epochs", None):
         return math.ceil(a.epochs * n / a.batch)
     if a.profile == "full" and not a.steps:
+        if getattr(a, "short_mrcl", False):
+            return 32 if task == "MedBookVQA" else 48
         if task == "MedBookVQA":
             return 300
         return 400 if getattr(a, "rtx96", False) else 600
@@ -292,7 +305,7 @@ def plan(a):
     candidates = {"matc": 2, "text": 0, "recal": 1, "raw2": 2, "answer": 2, "dense": 0}[
         a.method
     ]
-    for t in tasks:
+    for task_index, t in enumerate(tasks):
         files = source[t]["files"]
         size += sum(
             f["bytes"]
@@ -308,7 +321,10 @@ def plan(a):
         ns = schedule(a, fit, t)
         steps += ns
         gate += hold * (candidates + 1) * a.draws if candidates else 0
-        evaluations += len(te[t]) if te else min(ntest, a.eval_limit or ntest)
+        size_test = len(te[t]) if te else min(ntest, a.eval_limit or ntest)
+        evaluations += size_test * (
+            len(tasks) - task_index if a.short_mrcl else len(tasks) + 1
+        )
         print(f"{t:14} train {n:6,} test {ntest:6,} steps {ns:5,}")
     k = len(tasks)
     work = {
@@ -316,8 +332,8 @@ def plan(a):
         "calibration": k * (1 + int(candidates > 0)) * a.cal * a.group,
         "extra_trials": k * candidates * a.h * a.batch * a.group,
         "gate": gate,
-        "history": k * a.history,
-        "evaluation": (k + 1) * evaluations,
+        "history": (k - int(a.short_mrcl)) * a.history,
+        "evaluation": evaluations,
     }
     if a.method == "dense":
         work["calibration"] = work["history"] = 0
@@ -335,6 +351,7 @@ def plan(a):
     avg = min(
         a.max_new_tokens,
         a.mean_tokens
+        or (742 if a.short_mrcl else None)
         or {"smoke": 48, "fast": 128, "main": 192, "full": 512}[a.profile],
     )
     rates = (
@@ -351,6 +368,7 @@ def plan(a):
         cfg.setdefault("eval_repetition_penalty", 1.0)
         cfg.setdefault("micro_tokens", None)
         cfg.setdefault("rtx96", False)
+        cfg.setdefault("short_mrcl", False)
         mismatches = [
             k
             for k in (
@@ -369,6 +387,7 @@ def plan(a):
                 "micro_tokens",
                 "eval_repetition_penalty",
                 "rtx96",
+                "short_mrcl",
             )
             if cfg[k] != getattr(a, k)
         ]
@@ -403,7 +422,7 @@ def plan(a):
         print(
             "Required end-to-end throughput across all GPUs, NOT a hardware prediction:"
         )
-        for hours in [24, 48, 72]:
+        for hours in [12, 15] if a.short_mrcl else [24, 48, 72]:
             print(
                 f"  {hours} hour budget -> {math.ceil(count * avg / (hours * 3600)):,} effective tok/s"
             )

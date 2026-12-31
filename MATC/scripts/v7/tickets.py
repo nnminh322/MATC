@@ -6,6 +6,7 @@ import torch
 
 from src.matc_utils import discover_text_unit_groups, discover_vision_unit_groups
 
+from . import parallel as dp
 from .parallel import sum_tensor
 
 LR = 1e-6
@@ -78,6 +79,14 @@ def update_history(policy, branches, history, fit, anchor=False):
         if len(unique) >= policy.a.history:
             break
     rows = list(unique.values())
+    split = (
+        getattr(policy.a, "short_mrcl", False)
+        and dp.world() > 1
+        and len(rows) >= dp.world()
+    )
+    if split:
+        rows = rows[dp.rank() :: dp.world()]
+        torch.manual_seed(torch.initial_seed() + dp.rank() * 10000000)
     if policy.a.method != "text":
         params = activate(policy.model, parameters(vision))
         z = {
@@ -92,6 +101,9 @@ def update_history(policy, branches, history, fit, anchor=False):
                         z[g.group_id] += reduce_channel(
                             grad(params[s.name]).square(), s.axis
                         )
+        if split:
+            for v in z.values():
+                sum_tensor(v)
         # z currently stores sums per channel. Normalize by the coordinate-weighted mean.
         total = sum(x.sum() for x in z.values()).item()
         if not math.isfinite(total):
@@ -112,19 +124,26 @@ def update_history(policy, branches, history, fit, anchor=False):
     if not anchor:
         active = text if policy.a.method == "text" else text + vision
         params = activate(policy.model, parameters(active))
+        before = policy.tokens, policy.completions, policy.truncated
         answers, _ = policy.sample(rows, 1.0)
+        if split:
+            dp.sum_counts(policy, before)
         # The reference has been released by now. Keep one FP32 accumulator on device.
         pi = {k: torch.zeros_like(p, dtype=torch.float32) for k, p in params.items()}
         for r, y in zip(rows, answers):
             policy.fisher(r, y)
             for k, p in params.items():
                 pi[k].addcmul_(p.grad, p.grad)
+        if split:
+            # Sum the per-sequence squares, never square a reduced batch gradient.
+            for k in sorted(pi):
+                sum_tensor(pi[k])
         for gs in [text] if policy.a.method == "text" else branches:
             normalize_add(
                 history["pi"], {k: pi[k] for k in sorted(parameters(gs))}, capacity(gs)
             )
     activate(policy.model, set())
-    return len(rows)
+    return len(unique)
 
 
 def rank(gs, scores, cost, budget):
@@ -157,7 +176,7 @@ def rank(gs, scores, cost, budget):
 
 
 def calibrate(policy, gs, rows, history, budget, visual):
-    """Stream B against A. Store A gradients on CPU and mean suggested step on GPU."""
+    """Stream B against A. Keep A gradients on CPU and bound accelerator memory."""
     a = policy.a
     both = visual and a.method in ("matc", "answer")
     names = ["gain", "vis"] if both else ["gain"]
@@ -183,8 +202,16 @@ def calibrate(policy, gs, rows, history, budget, visual):
     if not R or len(rows) != 2 * R * a.batch:
         raise ValueError("Calibration must contain two equal halves of whole batches")
     stats = []
+    split = getattr(a, "short_mrcl", False) and dp.world() > 1
+    if split:
+        torch.manual_seed(torch.initial_seed() + dp.rank() * 10000000)
     for j in range(2 * R):
-        batch, s = policy.rollout(rows[j * a.batch : (j + 1) * a.batch], both)
+        prompts = rows[j * a.batch : (j + 1) * a.batch]
+        batch, s = (
+            dp.fit_batch(policy, prompts, vis=both)
+            if split
+            else policy.rollout(prompts, both)
+        )
         stats.append(s)
         for name in names:
             policy.backward(batch, weighted=name == "vis")
@@ -194,6 +221,10 @@ def calibrate(policy, gs, rows, history, budget, visual):
                 for spec in g.tensors:
                     k, axis = spec.name, spec.axis
                     v = grad(params[k])
+                    if split:
+                        # Both ranks used the global token denominator. Reduce before
+                        # applying the nonlinear Adam transform or computing risk.
+                        v = sum_tensor(v)
                     if moments:
                         moments[name][0] += v.square().sum() / (2 * R)
                         if j >= R:
@@ -203,10 +234,16 @@ def calibrate(policy, gs, rows, history, budget, visual):
                     if name == "gain":
                         u = first_step(v, a.lr)
                         if j < R:
+                            # The 4B text step alone occupies about 10 GiB in FP32.
+                            saved_u = (
+                                u.cpu()
+                                if getattr(a, "short_mrcl", False) and not visual
+                                else u
+                            )
                             if j == 0:
-                                step_a[k] = u / R
+                                step_a[k] = saved_u / R
                             else:
-                                step_a[k].add_(u, alpha=1 / R)
+                                step_a[k].add_(saved_u, alpha=1 / R)
                         else:
                             # <g_A^q,u_B> for both scoring rules, always with the raw step.
                             for q in names:
@@ -236,7 +273,7 @@ def calibrate(policy, gs, rows, history, budget, visual):
                         else:
                             first[name][k].add_(v.cpu(), alpha=1 / R)
                     else:
-                        term = reduce_channel(v * step_a[k], axis)
+                        term = reduce_channel(v * step_a[k].to(v.device), axis)
                         scores[name][key].sub_(term, alpha=1 / (2 * R * c))
     activate(policy.model, set())
     info = {"batches": stats, "eligible": capacity(gs), "budget": budget}

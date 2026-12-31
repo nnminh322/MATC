@@ -53,24 +53,32 @@ def sum_counts(p, before):
     ]
 
 
-def fit_batch(p, prompts):
+def fit_batch(p, prompts, vis=False):
     if world() == 1:
-        return p.rollout(prompts)
+        return p.rollout(prompts, True) if vis else p.rollout(prompts)
     before = (p.tokens, p.completions, p.truncated)
-    batch, stat = p.rollout(prompts[rank() :: world()])
+    shard = prompts[rank() :: world()]
+    batch, stat = p.rollout(shard, True) if vis else p.rollout(shard)
     sum_counts(p, before)
     rows, answers, adv, total, weights = batch
     counts = torch.tensor(
-        [total, stat["contrast"], stat["format_only"], stat["reward"]],
+        [
+            total,
+            stat["contrast"],
+            stat["format_only"],
+            stat["reward"],
+            stat.get("zero_visual", 0),
+        ],
         device=p.device,
         dtype=torch.float64,
     )
-    total, mixed, other, reward = sum_tensor(counts).tolist()
+    total, mixed, other, reward, zero = sum_tensor(counts).tolist()
     # Each local loss already uses the global denominator. Sum gradients exactly once.
     return (rows, answers, adv, int(total), weights), {
         "contrast": int(mixed),
         "format_only": int(other),
         "reward": reward / world(),
+        **({"zero_visual": int(zero)} if vis else {}),
     }
 
 

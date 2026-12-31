@@ -3,6 +3,7 @@
 import copy
 import json
 import math
+import os
 import time
 from statistics import mean
 
@@ -50,7 +51,11 @@ def metrics(matrix):
     return {
         "AvgAcc": 100 * mean(last),
         "FM": 100 * mean(last[j] - max(trajectories[j]) for j in range(n)),
-        "Learn": 100 * mean(diag[j] - matrix[j][j] for j in range(n)),
+        "Learn": (
+            100 * mean(diag[j] - matrix[j][j] for j in range(n))
+            if all(matrix[j][j] is not None for j in range(n))
+            else None
+        ),
         "Forget": 100 * mean(diag[j] - last[j] for j in range(n - 1))
         if n > 1
         else None,
@@ -74,6 +79,18 @@ class Run:
         self.history = new_history()
         self.matrix = []
         self.reports = []
+        self.stop_at = (
+            int(os.getenv("MATC_SHORT_STOP_AT", "0"))
+            if getattr(a, "short_mrcl", False)
+            else 0
+        )
+
+    def check_time(self):
+        if self.stop_at and dp.shared(time.time() >= self.stop_at):
+            self.log("wall_limit", completed=len(self.reports))
+            raise SystemExit(
+                "Time budget reached. No final score until all tasks are complete."
+            )
 
     def time_info(self):
         p = self.policy
@@ -106,7 +123,71 @@ class Run:
         for key in ["tokens", "completions", "truncated"]:
             setattr(self.policy, key, stats[key])
 
+    def seen_tests(self, te):
+        # CPO Table 2 uses just the diagonal and all cells below it.
+        after = len(self.matrix)
+        vals = [None] * len(te)
+        path = self.out / "eval-progress.json"
+        state = None
+        if not dp.rank() and path.exists():
+            state = json.loads(path.read_text())
+        state = dp.shared(state)
+        if state and state["after"] == after:
+            vals = state["values"]
+            self.restore_counts(state["stats"])
+        else:
+            state = None
+        for j, (name, rows) in enumerate(te.items()):
+            if j >= after or vals[j] is not None:
+                continue
+            torch.manual_seed(self.a.seed + 900000 + j)
+            previous = state if state and state["task"] == name else {}
+            offset = previous.get("done", 0)
+            score = previous.get("points", 0.0)
+            p = self.policy
+            width = 256 * dp.world()
+            for start in range(offset, len(rows), width):
+                self.check_time()
+                chunk = rows[start : start + width]
+                local = chunk[dp.rank() :: dp.world()]
+                before = (p.tokens, p.completions, p.truncated)
+                points = torch.zeros((), device=p.device, dtype=torch.float64)
+                if local:
+                    _, part = p.sample(local, 0.0)
+                    points = part[:, 0].double().sum()
+                if dp.world() > 1:
+                    dp.sum_counts(p, before)
+                score += dp.sum_tensor(points).item()
+                done = start + len(chunk)
+                if done == len(rows):
+                    vals[j] = score / done
+                if not dp.rank():
+                    write_json(
+                        path,
+                        {
+                            "after": after,
+                            "values": vals,
+                            "task": name,
+                            "done": done,
+                            "points": score,
+                            "stats": self.time_info(),
+                        },
+                    )
+                if done == len(rows):
+                    self.log("test", after=after, task=name, n=done, accuracy=vals[j])
+                else:
+                    self.log(
+                        "eval_progress",
+                        after=after,
+                        task=name,
+                        done=done,
+                        total=len(rows),
+                    )
+        self.matrix.append(vals)
+
     def evaluate(self, te):
+        if getattr(self.a, "short_mrcl", False):
+            return self.seen_tests(te)
         # Test observations only flow into the report, never into calibration or training seed.
         vals = []
         for j, (name, rows) in enumerate(te.items()):
@@ -156,7 +237,9 @@ class Run:
         if opt.opt is None:
             return
         a = self.a
+        interval = 4 if getattr(a, "short_mrcl", False) else 32
         for i in range(start, end):
+            self.check_time()
             torch.manual_seed(seed + i + dp.rank() * 10000000)
             prompts = [fit[(i * a.batch + j) % len(fit)] for j in range(a.batch)]
             meter = getattr(self.policy, "monitor", None)
@@ -186,7 +269,7 @@ class Run:
                     grad_norm=norm,
                     **stat,
                 )
-            if info is not None and ((i + 1) % 32 == 0 or i + 1 == end):
+            if info is not None and ((i + 1) % interval == 0 or i + 1 == end):
                 self.save_progress(opt, info, i + 1)
 
     def save_progress(self, opt, info, step):
@@ -276,6 +359,7 @@ class Run:
             for key, candidate in trials.items():
                 star.apply()
                 candidate.apply()
+                self.check_time()
                 answers[key] = dp.gate_scores(p, parts["gate"], a.draws, seed + 300000)
             winner, info["gate"] = decide(
                 answers["text"],
@@ -387,7 +471,10 @@ class Run:
         activate(p.model, set())
         torch.manual_seed(seed + 400000)
         info["history_images"] = (
-            0 if dense else update_history(p, self.branches, self.history, parts["fit"])
+            0
+            if dense
+            or (getattr(self.a, "short_mrcl", False) and i + 1 == len(evaluation))
+            else update_history(p, self.branches, self.history, parts["fit"])
         )
         info["history_bytes"] = sum(
             x.nbytes for vals in self.history.values() for x in vals.values()
@@ -414,6 +501,8 @@ class Run:
             write_json(self.out / "results.json", result)
             live(self.out, tasks, self.matrix, self.reports)
             (self.out / "progress.pt").unlink(missing_ok=True)
+            if getattr(self.a, "short_mrcl", False):
+                (self.out / "eval-progress.json").unlink(missing_ok=True)
         dp.barrier()
         self.log(
             "checkpoint",
@@ -452,6 +541,7 @@ class Run:
         for i, task in enumerate(tasks):
             if i < len(self.reports):
                 continue
+            self.check_time()
             self.task(i, task, tr[task], te)
             self.evaluate(te)
             if self.a.diagnostics:
@@ -486,6 +576,7 @@ def configure(a, device, revision):
         old.setdefault("world_size", 1)
         old.setdefault("engine", "hf")
         old.setdefault("rtx96", False)
+        old.setdefault("short_mrcl", False)
         old.setdefault("eval_repetition_penalty", 1.0)
         old.setdefault("bucket", False)
         old.setdefault("eager", False)

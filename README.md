@@ -1,5 +1,15 @@
 # MATC V7 · Hướng dẫn chạy từ A đến Z
 
+## Giới hạn 15 giờ cho một hàng MATC
+
+Chạy từ thư mục có `run.py` trên server Linux đã cài vLLM.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh
+```
+
+[Hướng dẫn và giới hạn của lịch 224 bước](MATC/README.md#mrcl-15h). Tính đủ năm accuracy, MFT, MFN và MTA nếu hoàn tất. Thời hạn không tự gia hạn khi resume. Kết quả dùng ngân sách thấp hơn CPO 4B, có thể chưa hoàn tất trong 15 giờ.
+
 ## Chạy riêng MATC trên 2 × RTX PRO 6000 96 GB
 
 [Hướng dẫn cấu hình 1.900 bước, đo GPU và đọc bảng](MATC/README.md#rtx96). Sau khi cài môi trường vLLM, chạy từ thư mục có `run.py`.

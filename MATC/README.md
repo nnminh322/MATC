@@ -1,5 +1,45 @@
 # MATC: Modality-Aware Ticket Calibration for Continual VLM Reasoning
 
+<a id="mrcl-15h"></a>
+## MATC 4B với giới hạn 15 giờ trên hai RTX PRO 6000
+
+Chọn lệnh này cho **một hàng MATC seed 42 với ngân sách học rút gọn**. Nếu hoàn tất, hàng cuối có đủ 5 điểm test, MFT, MFN và MTA. Trần 15 giờ giới hạn thời gian chạy. Kết quả có thể chưa đủ khi hết giờ. Không có điểm cuối giả định cho task chưa hoàn thành.
+
+### Chạy trên server đã cài vLLM và có dữ liệu
+
+Trong tmux, chạy từ thư mục chứa `run.py`. Linux cần GNU `timeout` và `flock`. Xem [môi trường vLLM](#mrcl-rtx) nếu cài từ đầu.
+
+```bash
+cd /root/vlegalbenchV2/draft/matc-v7/MATC
+git pull --ff-only origin main
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh
+```
+
+Launcher tự dùng `/data/matc/.venv-vllm/bin/python` nếu có và tìm dữ liệu ở `/data/matc/data`. Đổi thư mục gốc qua `MATC_ROOT` hoặc giữ `DATA_DIR` và `HF_HOME` đã đặt. Script bỏ qua biến `OUT` của run dài. Thư mục riêng mặc định là `/data/matc/runs/mrcl-15h-2gpu`. Chỉ đặt `MATC_SHORT_OUT` khi cần đổi nơi lưu. Để theo dõi từ cửa sổ khác, dùng các lệnh sau.
+
+```bash
+R=/data/matc/runs/mrcl-15h-2gpu
+tail -n 5 "$R/matc-s42/events.jsonl"
+cat "$R/matc-s42/live.md"
+# Sau khi hoàn tất
+cat "$R/table-s42.md"
+```
+
+### Phần được giữ và phần được rút gọn
+
+- Qwen3-VL-4B-Instruct, BF16, 32 prompt × 8 câu mỗi bước trên hai GPU, LR 5e-6, trần 2.048 token cho cả train và test. Giữ cách đề cử, H=4, calibration 128 ảnh mỗi nhánh, gate tối đa 512 ảnh × 4 lượt, history 256 ảnh. Không hạ ngưỡng để ép chọn Vision.
+- MedBookVQA 32 bước, Navigation, We-Math2, Puzzle và FinMME 48 bước mỗi task. Tổng cộng 224 bước giữ lại theo lịch, thêm tối đa 40 bước thử ứng viên. CPO 4B dùng 2.700 bước. Mức giảm này có thể làm giảm khả năng học và thay đổi lựa chọn ticket. Ghi rõ ngân sách khi dẫn kết quả. Các số CPO trong bảng chỉ để tham khảo.
+- Sau từng task, chấm toàn bộ test của những task đã học theo [lịch đánh giá CPO](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/scripts/GRPO-CL-4B/eval.sh). Tổng 18.096 lượt test, trong đó 6.258 ở checkpoint cuối. Các ô trước khi học để trống. MFT, MFN, MTA, Forget và FM vẫn tính được. Không có zero-shot tự chạy hay Learn. Trạng thái sau task cuối bỏ qua cập nhật Fisher vì không còn task tiếp theo.
+- Hai GPU chia theo prompt cho calibration, train và gate, chia theo ảnh cho history. Gradient được cộng trước phép biến đổi Adam trong calibration. Fisher cộng bình phương gradient từng câu. Chuyển tensor FP32 của bước Text giả định trong calibration sang RAM, khoảng 10 GiB bổ sung mỗi tiến trình. VRAM trống ở cuối bước fit chưa phản ánh đỉnh sử dụng của tất cả các chặng.
+
+### Ngân sách và dừng
+
+Phép đo một bước MedBookVQA trên hai GPU cho 84,9 giây với độ dài trung bình 742 token/câu. 224 bước chính ở tốc độ đó cần 5,28 giờ. 40 bước thử tốn thêm khoảng 57 phút, chưa tính calibration, gate, history, test, khởi động và lưu dữ liệu. Với tối đa 127.664 câu, để hoàn tất trong 15 giờ ở độ dài trung bình 742 token cần khoảng 1.755 token/giây **tính toàn bộ thời gian**. Tốc độ 2.237 token/giây đo riêng trong một bước fit chưa xác nhận điều kiện này cho cả chuỗi. Không có dự báo chắc chắn từ một task.
+
+Thời hạn nằm ở `deadline.epoch`, tính từ lúc launcher đặt đồng hồ, bao gồm tải dữ liệu, khởi động và khoảng nghỉ. Nếu gián đoạn, chạy lại cùng lệnh trong cửa sổ còn lại. Lưu sau chọn ticket, mỗi 4 bước fit chính, cuối task và từng cụm chấm. Khi ngắt giữa lúc chọn ticket có thể phải chạy lại chặng đó. Khi tiếp tục giữa lúc chấm, runner có thể tính lại history trước khi nạp các điểm đã lưu.
+
+Sau 14 giờ 55 phút, runner yêu cầu dừng ở điểm kiểm tra gần nhất. GNU timeout gửi TERM ở phút 58 và có thể gửi KILL sau 60 giây nữa. Nếu hết giờ, xem `live.md`, `results.json` và `eval-progress.json` của task đang chấm. Chỉ launcher `mrcl_15h.sh` đặt giới hạn thời gian, cờ Python `--short-mrcl` chỉ thiết lập ngân sách và lịch đánh giá.
+
 <a id="rtx96"></a>
 ## Một dòng MATC trên 2 × RTX PRO 6000 96 GB
 

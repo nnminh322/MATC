@@ -203,6 +203,7 @@ def execute(opts):
                     if (
                         mode == "original"
                         and cap == a.max_new_tokens
+                        and result["accuracy"][j][k] is not None
                         and not opts.limit
                     ):
                         row["difference_from_log"] = (

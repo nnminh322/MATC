@@ -278,7 +278,9 @@ def test_branches_on_saved_task(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("method", ["text", "recal", "raw2", "answer", "matc", "dense"])
+@pytest.mark.parametrize(
+    "method", ["text", "recal", "raw2", "answer", "matc", "dense", "matc_short"]
+)
 def test_full_run_resume_two_tasks(tmp_path, method):
     """Exercise generation, gradients, history and replay without the external weights."""
     from scripts.v7.train import Run
@@ -286,7 +288,7 @@ def test_full_run_resume_two_tasks(tmp_path, method):
     def make_run():
         a = full(
             "--method",
-            method,
+            "matc" if method == "matc_short" else method,
             "--steps",
             "3",
             "--batch",
@@ -304,6 +306,7 @@ def test_full_run_resume_two_tasks(tmp_path, method):
             "--output-dir",
             str(tmp_path),
         )
+        a.short_mrcl = method == "matc_short"
         model = make_tiny_qwen3_vl()
         model.generation_config.eos_token_id = 2
         model.generation_config.pad_token_id = 0
@@ -346,6 +349,10 @@ def test_full_run_resume_two_tasks(tmp_path, method):
     resume = make_run()
     resume.execute(tr, te)
     assert len(resume.matrix) == 3
+    if method == "matc_short":
+        assert resume.matrix[0] == [None, None] and resume.matrix[1][1] is None
+        assert resume.reports[-1]["history_images"] == 0
+        assert metrics(resume.matrix)["Learn"] is None
     assert all(
         torch.equal(a, b)
         for a, b in zip(r.policy.model.parameters(), resume.policy.model.parameters())
