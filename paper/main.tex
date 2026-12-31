@@ -1,0 +1,470 @@
+%%%%%%%% ICML 2027 SUBMISSION FILE %%%%%%%%%%%%%%%%%
+
+\documentclass{article}
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+
+% Initial blind submission for ICML 2027 review:
+\usepackage{icml2027}
+% For camera-ready version, use:
+% \usepackage[accepted]{icml2027}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{mathtools}
+\usepackage{amsthm}
+\usepackage[capitalize,noabbrev]{cleveref}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% THEOREMS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{assumption}[theorem]{Assumption}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\icmltitlerunning{Modality-Aware Ticket Calibration for Continual Multimodal Reasoning}
+
+\begin{document}
+
+\twocolumn[
+  \icmltitle{Modality-Aware Ticket Calibration for Continual Multimodal Reasoning}
+
+  \icmlsetsymbol{equal}{*}
+
+  \begin{icmlauthorlist}
+    \icmlauthor{Anonymous Author(s)}{anon}
+  \end{icmlauthorlist}
+
+  \icmlaffiliation{anon}{Anonymous Affiliation}
+  \icmlcorrespondingauthor{Anonymous Author}{anonymous@example.com}
+
+  \icmlkeywords{Continual Learning, Vision-Language Models, Reinforcement Learning with Verifiable Rewards, Sparse Adaptation, ICML}
+
+  \vskip 0.3in
+]
+
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Continual reinforcement learning with verifiable rewards (RLVR) requires vision-language models (VLMs) to acquire new multimodal reasoning capabilities across sequential tasks without replaying historical data or forgetting prior skills.
+Because updating the vision encoder under standard RLVR routinely causes severe cross-task forgetting, existing systems commonly freeze the vision encoder and adapt only the language decoder, preserving stability at the cost of a hard plasticity ceiling on tasks demanding new local visual distinctions.
+We trace this trade-off to an observability asymmetry at the vision-language interface coupled with localized feature modularity inside vision feed-forward layers, and propose Modality-Aware Ticket Calibration (MATC) to adapt the language reader before selectively opening and gating compact visual parameter subsets.
+Designed for replay-free continual multimodal reasoning under a single shared model without task identifiers at inference, MATC aims to unlock visual plasticity on visually demanding tasks while automatically retaining frozen-vision stability whenever language adaptation suffices.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Reinforcement learning with verifiable rewards (RLVR) has emerged as an effective post-training paradigm for improving step-by-step multimodal reasoning in vision-language models (VLMs) using automated outcome verifiers \citep{shao2024deepseekmath,zheng2025gspo,bai2025qwen25vl}.
+When deployed in evolving environments, however, a VLM must absorb new visual domains and reasoning skills sequentially, while privacy, licensing, and storage constraints frequently prevent retaining data from earlier tasks.
+This defines the problem of replay-free continual RLVR for VLMs: updating a single shared model across a stream of tasks so that it acquires new multimodal skills without eroding previously learned capabilities \citep{lai2026rft,luo2026cpo}.
+Existing continual learning approaches address forgetting through historical data replay \citep{luo2026cpr}, soft parameter-drift regularization \citep{kirkpatrick2017ewc,luo2026cpo}, or sparse parameter isolation that updates only a small task-specific subnetwork, often termed a ticket \citep{mallya2018packnet,panda2024lota,zhang2025lori}.
+Sparse ticket adaptation is particularly attractive in replay-free RLVR because freezing parameters outside the selected subset enforces strict weight isolation across tasks while keeping a single unified model at inference without task identifiers \citep{adewuyi2026multiple}.
+
+In continual VLM post-training, standard sparse and dense pipelines typically freeze the vision encoder entirely and restrict updates to the language decoder.
+Keeping the vision encoder fixed preserves pretrained visual representations and reliably prevents the sharp cross-task degradation observed when vision parameters are updated alongside language weights.
+Nevertheless, even a strongly pretrained and aligned vision encoder cannot always separate specialized local visual distinctions required by newly arriving tasks, such as fine geometric annotations, dense scene text, medical pathology cues, or subtle relational attributes.
+Simply unfreezing the vision encoder or applying uniform single-pass ticket calibration across both branches frequently performs worse than keeping vision frozen.
+Our objective is to enable selective, replay-free vision adaptation that overcomes the frozen-vision plasticity ceiling on visually demanding tasks while maintaining the retention stability of a frozen encoder.
+
+Prevailing continual multimodal methods treat forgetting as a uniform parameter-drift problem across modalities, penalizing vision and language weights with the same behavioral rule \citep{luo2026cpo} or ranking candidate weights from raw single-pass calibration gradients.
+Such uniform treatment overlooks an asymmetry in how RLVR supervision reaches the two branches.
+A vision transformer encodes an image independently of the prompt into dense visual tokens shared by every downstream query, whereas RLVR rewards supervise long chain-of-thought text completions generated by the language decoder.
+Consequently, gradients propagated back to the vision encoder are diluted by hundreds of non-visual reasoning tokens and filtered through the language decoder's outdated visual reading behavior.
+Under adaptive optimizers such as Adam \citep{kingma2015adam}, low signal-to-noise vision gradients are still normalized into sizable random-walk updates that push shared image representations along unqueried directions, causing forgetting even when learning progress is minimal.
+Inside a pretrained vision transformer, however, localized visual features are modularly organized across parallel feed-forward MLP channels that act as key-value feature detectors \citep{geva2021transformer}, while patch embeddings, self-attention layers, and the multimodal projector govern global spatial mixing and cross-modal alignment.
+Freezing the entire vision encoder leaves these modular MLP channels untouched, whereas naive unfreezing or single-pass calibration opens noisy channels before the language decoder learns where to attend and without controlling drift on unqueried visual features.
+Exploiting this modular visual structure without triggering noise-driven drift requires decoupling how language and vision parameters are evaluated and opened across tasks.
+
+Guided by this perspective on interface observability and vision MLP modularity, we propose Modality-Aware Ticket Calibration (MATC) with three linked contributions:
+\begin{enumerate}
+  \item We formalize the vision-language interface gradient decomposition and adaptive-step signal-to-noise dynamics to explain why low-SNR vision updates induce unsupervised representation drift and first-order blind spots relative to freezing the vision encoder.
+  \item Building on this diagnosis, we introduce modality-aware calibration metrics for vision MLP channels that isolate visually grounded token signals, estimate unbiased adaptive-step gain, and penalize both behavioral policy forgetting and visual representation sensitivity without replay.
+  \item Using these metrics, we design a text-first staged allocation schedule with selective vision gating that adapts the language reader before nominating vision channels and automatically preserves frozen-vision stability when opening vision yields no verified benefit.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Continual RLVR and Forgetting in Multimodal Models.}
+Group-relative policy optimization methods such as GRPO \citep{shao2024deepseekmath} and its sequence-level variant GSPO \citep{zheng2025gspo} improve reasoning by optimizing policy likelihoods against automated outcome verifiers.
+Recent studies show that while reinforcement fine-tuning mitigates forgetting relative to supervised fine-tuning on some continual VLM benchmarks \citep{lai2026rft}, sequential RLVR still suffers substantial catastrophic forgetting across diverse multimodal domains \citep{luo2026cpo,luo2026cpr}.
+To counter forgetting, CPR replays historical prompts to preserve prior behavior \citep{luo2026cpr}, whereas replay-free methods penalize parameter drift using behavioral curvature proxies such as diagonal Fisher information in EWC \citep{kirkpatrick2017ewc}, Kronecker-factored curvature \citep{martens2015kfac}, or historical parameter movement in CPO \citep{luo2026cpo}.
+Unlike replay-based methods or post-hoc soft regularizers that allow noisy updates across all weights and apply the same rule to vision and language, MATC operates strictly without replay and isolates updates prior to joint training using modality-specific selection criteria.
+
+\paragraph{Modality Asymmetry and Visual Grounding in VLMs.}
+Prior analyses in supervised and contrastive multimodal learning document both information density imbalance between images and text \citep{schrodi2025two} and modality competition during joint training \citep{huang2022modality}.
+In continual multimodal learning, MG-CLIP \citep{huang2025mgclip} and FPCD \citep{peng2025fpcd} preserve cross-modal geometry in dual-encoder architectures, AIM \citep{zhang2026aim} exploits parameter-scale asymmetry via asymmetric masking for continual VQA, and visual dependence-aware continual post-training \citep{li2026vda} leverages visual dependence in unsupervised adaptation.
+Parallel work in single-task multimodal RL highlights that only a small fraction of reasoning tokens actively depend on visual evidence and uses vision-anchored token selection to sharpen policy updates \citep{jin2026visionanchored}.
+Meanwhile, mechanistic analyses of transformers show that feed-forward MLP layers store localized features across modular key-value channels \citep{geva2021transformer}.
+MATC bridges these directions for replay-free continual RLVR by combining visually grounded token sensitivity with visual Jacobian preservation to calibrate localized vision MLP channels after the language reader adapts.
+
+\paragraph{Sparse Subnetwork Adaptation and Staged Unfreezing.}
+Selecting sparse trainable subnetworks traces back to iterative pruning and the lottery ticket hypothesis \citep{mallya2018packnet,frankle2019lottery}, and has been extended to continual and parameter-efficient LLM adaptation via orthogonal subspaces \citep{wang2023olora}, gradient-based parameter selection \citep{zhang2024gps}, sparse tickets in LoTA \citep{panda2024lota}, masked adapters in LoRI \citep{zhang2025lori}, and Fisher-guided adapter allocation in ELLA \citep{dasbiswas2026ella}.
+Recent investigations further show that sparse subnetworks can match full-parameter updates under low-rank adaptation and RLVR \citep{damirchi2025quest,adewuyi2026multiple}.
+Separately, staged unfreezing such as linear probing before fine-tuning \citep{kumar2022lpft} demonstrates that adapting downstream heads before unfreezing pretrained visual backbones reduces feature distortion.
+Whereas prior sparse ticket methods rank weights in a single pass with fixed per-task quotas and modality-uniform scores, MATC decouples language and vision allocation through a text-first warm-up stage and gates vision tickets dynamically so frozen-vision adaptation emerges naturally when vision updates are unnecessary.
+
+\section{Preliminaries}
+\label{sec:prelim}
+
+\subsection{Replay-Free Continual RLVR}
+\label{sec:prelim_setup}
+
+We consider a VLM policy $\pi_\theta$ trained sequentially on $T$ multimodal reasoning tasks $\mathcal{D}_1, \dots, \mathcal{D}_T$ with known task boundaries.
+At task $t$, the model starts from the checkpoint $\theta_{t-1} = (v^{(0)}, l^{(0)})$ obtained after task $t-1$, where $v$ and $l$ denote the trainable parameter pools of the vision encoder and the language decoder, respectively.
+The learner has access only to the current task dataset $\mathcal{D}_t$, an automated outcome verifier, and compact historical sensitivity statistics $(\Omega_t^\pi, \Omega_t^Z)$ accumulated from previous tasks; no images, prompts, or rollouts from earlier tasks are retained.
+At inference time, the single accumulated model $\pi_{\theta_T}$ evaluates all tasks without task identifiers.
+
+Given an image $I_m$ and text query $Q_m$, the vision encoder produces visual token features $Z_v(I_m)$ independently of $Q_m$, which pass through the multimodal projector into the language decoder.
+During RLVR, the policy samples $G$ completions $\{y_{ms}\}_{s=1}^G$ from $\pi_{\theta}$, scores each completion with an automated verifier, and optimizes the per-prompt on-policy GRPO surrogate objective \citep{shao2024deepseekmath}:
+\begin{equation}
+  \mathcal{L}_m(\theta) = \frac{1}{Z_m} \sum_{s=1}^G \sum_{u=1}^{|y_{ms}|} \ell_{msu}(\theta),
+  \label{eq:grpo_loss}
+\end{equation}
+where $Z_m = \sum_{s=1}^G |y_{ms}|$ is the total count of valid completion tokens and $\ell_{msu}(\theta)$ combines the group-relative policy gradient term at token $u$ with a KL regularizer weighted by $\beta_{\mathrm{KL}}$ and anchored at $\pi_{\theta_{t-1}}$ (exact advantage normalization, token surrogate, and verifier formatting details are provided in \cref{app:rlvr}).
+
+\subsection{Structured MLP Tickets and Sparse Calibration Foundation}
+\label{sec:prelim_tickets}
+
+To preserve global spatial mixing and cross-modal alignment across tasks, we keep patch embeddings, vision self-attention, all normalization layers, vocabulary embeddings, and the multimodal projector permanently frozen.
+Trainable parameters are partitioned into disjoint structured MLP channel units across the two branches:
+\begin{itemize}
+  \item \emph{Vision MLP units ($\mathcal{P}_V$).} Inside each vision transformer block MLP, each hidden channel unit $i \in \mathcal{P}_V$ pairs its input projection row(s), per-channel input bias(es), and output projection column into a parameter vector $\mathbf{v}_i \in \mathbb{R}^{c_i}$ of size $c_i$, excluding shared output biases.
+  \item \emph{Language MLP units ($\mathcal{P}_L$).} Inside each decoder SwiGLU MLP block, each hidden channel unit $j \in \mathcal{P}_L$ pairs the corresponding gate-projection row, up-projection row, and down-projection column into a parameter vector $\mathbf{l}_j \in \mathbb{R}^{c_j}$ (explicit tensor indexing and extension to decoder attention rows appear in \cref{app:units}).
+\end{itemize}
+A sparse ticket for task $t$ is a pair of subsets $(\mathcal{S}_t^V, \mathcal{S}_t^L) \subseteq \mathcal{P}_V \times \mathcal{P}_L$, each constrained by a parameter budget $K$.
+During optimization, our sparse AdamW implementation maintains FP32 master copies, gradients, and optimizer moments exclusively on the selected channel slices, ensuring exact bitwise freezing of every parameter outside the active ticket (\cref{app:units}).
+
+In sparse continual adaptation on the language branch \citep{kirkpatrick2017ewc,panda2024lota,zhang2025lori}, a task begins with rollout calibration: sampling calibration prompts from $\mathcal{D}_t$, computing policy gradients without updating weights, ranking candidate units by predicted loss reduction minus historical policy Fisher risk, and opening the top-ranked units per layer within budget $K$.
+Extending this paradigm directly to the vision encoder, however, fails for structural reasons that we analyze next.
+
+\section{Modality-Aware Ticket Calibration (MATC)}
+\label{sec:method}
+
+MATC builds directly on the sparse language-ticket calibration foundation outlined in \cref{sec:prelim_tickets}, leaving the RLVR training loss and sparse optimizer unchanged while redesigning how vision MLP channels are diagnosed, scored, scheduled, and gated.
+Matching our three contributions, we first analyze interface observability and adaptive drift dynamics (\cref{sec:diagnosis}), then formulate modality-aware calibration metrics for vision channels (\cref{sec:metrics}), and finally present our text-first staged allocation schedule with paired selective vision gating (\cref{sec:schedule}).
+
+\subsection{Modality Asymmetry and Adaptive Drift Dynamics}
+\label{sec:diagnosis}
+
+To understand why naive unfreezing or standard single-pass ticket calibration degrades performance on the vision encoder, we examine how task supervision crosses the vision-language interface.
+For expected task reward $J(v, l) = \mathbb{E}_{(I,Q)\sim\mathcal{D}_t}\mathbb{E}_{Y\sim\pi_l(\cdot \mid Z_v(I), Q)}[r(I, Q, Y)]$, applying the chain rule to vision unit $i \in \mathcal{P}_V$ yields
+\begin{equation}
+  \nabla_{\mathbf{v}_i} J(v, l)
+  = \mathbb{E}_{(I,Q)\sim\mathcal{D}_t}\!\left[
+    D_i(I)^\top \mathbf{e}_l(I, Q)
+  \right],
+  \label{eq:interface}
+\end{equation}
+where $D_i(I) = \partial \operatorname{vec}(Z_v(I)) / \partial \mathbf{v}_i$ is the prompt-independent representation Jacobian of unit $i$, and $\mathbf{e}_l(I, Q) = \nabla_{\operatorname{vec}(Z)} \mathbb{E}_{Y \mid Z, Q}[r]$ is the language decoder's visual reading sensitivity.
+
+Consider a small update $\Delta\mathbf{v}_i$ that perturbs visual features by $D_i(I)\Delta\mathbf{v}_i$.
+At any sample $(I, Q)$ with $\mathbf{e}_l(I, Q) \neq \mathbf{0}$, let $\Pi_\parallel$ project orthogonally onto the reading direction $\mathbf{e}_l(I, Q)$ and let $\Pi_\perp = I - \Pi_\parallel$ project onto its orthogonal complement.
+By Pythagoras' theorem, total visual feature energy splits into two components:
+\begin{equation}
+  \begin{aligned}
+    \|D_i(I)\Delta\mathbf{v}_i\|_2^2
+    &= \|\Pi_\parallel D_i(I)\Delta\mathbf{v}_i\|_2^2 \\
+    &\quad + \|\Pi_\perp D_i(I)\Delta\mathbf{v}_i\|_2^2.
+  \end{aligned}
+  \label{eq:pythagoras}
+\end{equation}
+Current-task supervision controls only the aligned term $\|\Pi_\parallel D_i(I)\Delta\mathbf{v}_i\|_2^2$.
+Because $Z_v(I)$ encodes dense visual content independently of the prompt, energy injected into $\Pi_\perp$ constitutes unsupervised representation drift across visual directions queried by earlier tasks.
+
+This geometric vulnerability is compounded by adaptive optimization when vision gradients suffer from low signal-to-noise ratio (SNR).
+Across a long reasoning completion, residual attention from hundreds of non-visual text tokens adds zero-mean sampling noise variance $\sigma_{k,\mathrm{txt}}^2$ to the visually grounded gradient variance $\sigma_{k,\mathrm{vis}}^2$ at vision coordinate $k$.
+
+\begin{proposition}[Adaptive-Step Noise Floor and First-Order Blind Spot]
+  \label{prop:snr_drift}
+  Consider a vision coordinate $k$ receiving independent stochastic gradients $g_{k,n} = \mu_k + \xi_{k,n}^{\mathrm{vis}} + \xi_{k,n}^{\mathrm{txt}}$ over $N$ steps with mean $\mu_k$, total variance $\sigma_k^2 = \sigma_{k,\mathrm{vis}}^2 + \sigma_{k,\mathrm{txt}}^2 > 0$, and step-level SNR $\rho_k = \mu_k^2 / (\mu_k^2 + \sigma_k^2)$.
+  Under RMS-normalized steps $\Delta v_{k,n} = \eta g_{k,n} / \sqrt{\mu_k^2 + \sigma_k^2}$, the cumulative update $\Delta v_k^{(N)} = \sum_{n=1}^N \Delta v_{k,n}$ satisfies
+  \begin{align}
+    \mathbb{E}\big[\mu_k \Delta v_k^{(N)}\big] &= \eta N |\mu_k|\sqrt{\rho_k}, \label{eq:snr_gain} \\
+    \mathbb{E}\big[(\Delta v_k^{(N)})^2\big] &= \eta^2 \big(N^2 \rho_k + N(1 - \rho_k)\big). \label{eq:snr_drift}
+  \end{align}
+  Moreover, at task start $(v^{(0)}, l^{(0)})$, single-pass gradients on $\mathcal{D}_t$ vanish identically for redundant channels ($D_i \equiv 0$), channels protecting unqueried prior-task or pretrained features ($D_i^\top \mathbf{e}_{l^{(0)}} \equiv \mathbf{0}$ with $\|D_i\|_F > 0$), and latent channels that become active only after language reading updates from $l^{(0)}$ to an adapted state $l'$.
+\end{proposition}
+
+The intuition behind \cref{prop:snr_drift} is direct (full proof in \cref{app:proofs}).
+When text-token noise drives $\rho_k \to 0$, the expected learning gain in \eqref{eq:snr_gain} vanishes, yet the expected squared displacement in \eqref{eq:snr_drift} remains anchored at the positive random-walk floor $\eta^2 N$.
+Multiplied by $D_i(I)$ in \eqref{eq:pythagoras}, this random-walk floor injects unsupervised drift into shared image features, explaining why opening low-SNR vision channels degrades performance relative to freezing the vision encoder.
+At the same time, first-order gradients measured at task start cannot separate unqueried features that must be protected from latent channels waiting for the language decoder to adjust its visual reading filter.
+This diagnosis determines the three calibration signals developed next.
+
+\subsection{Modality-Aware Calibration Metrics}
+\label{sec:metrics}
+
+To select vision MLP channels accurately without replay, MATC replaces raw single-pass gradient ranking with three targeted metrics addressing text dilution, estimator bias under adaptive steps, and unqueried visual drift.
+
+\paragraph{Visually Grounded Token Reweighting.}
+In long chain-of-thought completions, most generated tokens perform symbolic or syntactic reasoning and depend little on spatial image details, yet residual softmax attention onto visual tokens propagates high-variance noise into ViT gradients.
+To isolate tokens that actively inspect the image without extra backward passes, we construct a spatially flattened visual representation $\bar{Z}_v(I_m)$ by replacing every visual token of image $I_m$ with the spatial average of its visual tokens, preserving sequence length and feature scale while removing spatial detail.
+One gradient-free forward pass through the language decoder yields the visual sensitivity of each generated token $y_{msu}$:
+\begin{equation}
+  \begin{aligned}
+    \delta_{msu} = \Big|
+      &\log\pi_\theta\big(y_{msu} \mid Z_v(I_m), Q_m, y_{ms,<u}\big) \\
+      &- \log\pi_\theta\big(y_{msu} \mid \bar{Z}_v(I_m), Q_m, y_{ms,<u}\big)
+    \Big|.
+  \end{aligned}
+  \label{eq:token_delta}
+\end{equation}
+Tokens that rely purely on preceding text context exhibit $\delta_{msu} \approx 0$, whereas tokens reporting visual evidence drop sharply in probability once spatial detail is removed.
+After clipping extreme values and normalizing within each prompt to unit mean token weight $w_{msu}^{\mathrm{vis}} \ge 0$ (\cref{app:estimators}), we compute the visually grounded calibration gradient for vision unit $i$:
+\begin{equation}
+  \mathbf{g}_{mi}^{\mathrm{vis}} = \nabla_{\mathbf{v}_i}\!\left(
+    \frac{1}{Z_m} \sum_{s=1}^G \sum_{u=1}^{|y_{ms}|}
+    w_{msu}^{\mathrm{vis}}\,\ell_{msu}(\theta)
+  \right).
+  \label{eq:vis_grad}
+\end{equation}
+Because $\ell_{msu}$ is weighted directly at the token log-probability level during calibration, non-visual tokens are suppressed while visually anchored tokens govern $\mathbf{g}_{mi}^{\mathrm{vis}}$.
+For language units $j \in \mathcal{P}_L$, we retain standard unweighted gradients $\mathbf{g}_{mj}^{\mathrm{raw}}$ ($w \equiv 1$) because the language decoder must adapt both reasoning syntax and answer formatting.
+
+\paragraph{Cross-Split Adam-Step Gain.}
+Scoring a unit by its gradient norm or by coordinate-wise truncated sample moments introduces positive finite-sample bias on zero-signal channels and creates a mismatch if the optimizer during training takes unweighted Adam steps.
+To obtain an unbiased unit-level gain estimate that directly reflects the step taken during subsequent sparse training, we split the calibration prompts into two independent halves $A$ and $B$ of equal batch count.
+On each half $h \in \{A, B\}$, we average the evaluation gradient $\bar{\mathbf{g}}_g^{\mathrm{eval},(h)}$ ($\mathrm{eval} = \mathrm{raw}$ for language, $\mathrm{eval} \in \{\mathrm{vis}, \mathrm{raw}\}$ for vision) and the normalized Adam-like first step $\bar{\mathbf{u}}_g^{(h)}$ induced by raw minibatch gradients $\mathbf{u}_g = -\eta\,\mathbf{g}_g^{\mathrm{raw}} / (|\mathbf{g}_g^{\mathrm{raw}}| + \epsilon_A)$.
+We then score unit $g$ by the symmetrized cross-half directional decrease:
+\begin{equation}
+  \begin{aligned}
+    \mathrm{Gain}_g^{\mathrm{eval}}
+    = -\frac{1}{2 c_g}\Big(
+      &\big\langle \bar{\mathbf{g}}_g^{\mathrm{eval},(A)}, \bar{\mathbf{u}}_g^{(B)} \big\rangle \\
+      &+ \big\langle \bar{\mathbf{g}}_g^{\mathrm{eval},(B)}, \bar{\mathbf{u}}_g^{(A)} \big\rangle
+    \Big).
+  \end{aligned}
+  \label{eq:cross_gain}
+\end{equation}
+Because halves $A$ and $B$ are independent, any pure-noise channel with zero true mean gradient satisfies $\mathbb{E}[\mathrm{Gain}_g^{\mathrm{eval}}] = 0$ without coordinate-wise truncation bias.
+Equally important, pairing the visually grounded evaluation gradient $\bar{\mathbf{g}}_i^{\mathrm{vis}}$ with the unweighted training step $\bar{\mathbf{u}}_i$ rewards a vision channel only when the actual step taken during training consistently improves visually grounded tokens across independent prompts.
+
+\paragraph{Dual Forgetting Cost without Replay.}
+While $\mathrm{Gain}_g^{\mathrm{eval}}$ estimates new-task benefit, it does not quantify interference with prior tasks or unqueried visual features.
+At the end of each completed task $s < t$, we estimate coordinate-wise diagonal policy Fisher sensitivity via on-policy sequence rollouts from $\pi_{\theta_s}$ and accumulate
+\begin{equation}
+  \Omega_{t,\alpha}^\pi
+  = \sum_{s < t} \mathbb{E}_{\mathcal{D}_s,\pi_{\theta_s}}\!\left[
+    \left(\frac{\partial \log \pi_{\theta_s}(Y \mid I, Q)}{\partial \theta_\alpha}\right)^2
+  \right].
+  \label{eq:fisher_pi}
+\end{equation}
+As established in \cref{sec:diagnosis}, $\Omega_{t}^\pi$ alone cannot see visual directions orthogonal to prior reading filters and vanishes identically at $t=1$.
+For each vision MLP unit $i \in \mathcal{P}_V$, we therefore accumulate a complementary visual Jacobian sensitivity measuring perturbation energy on the normalized visual token matrix $\widetilde{Z}_v(I)$ across all spatial directions:
+\begin{align}
+  \Omega_{t,i}^Z &= \gamma_0 F_{0,i}^Z + \sum_{s < t} F_{s,i}^Z, \label{eq:omega_z} \\
+  F_{s,i}^Z &= \frac{1}{c_i}\mathbb{E}_{I\sim\mathcal{D}_s}\!\big\|\widetilde{D}_i(I)\big\|_F^2, \label{eq:f_z}
+\end{align}
+where $\widetilde{D}_i(I) = \partial \operatorname{vec}(\widetilde{Z}_v(I)) / \partial \mathbf{v}_i$ and $F_{0,i}^Z$ anchors the pretrained encoder using unlabeled images from the first task before any updates occur.
+Rather than materializing $\widetilde{D}_i(I)$ or backpropagating through the language decoder, $F_{s,i}^Z$ is estimated unbiasedly with Hutchinson Rademacher probing strictly inside the vision encoder and stored as a single scalar per channel (\cref{app:estimators}).
+Each historical statistic is normalized to unit mean per modality before accumulation so both terms share a comparable scale.
+Let $\overline{u^2}_{gk}$ denote the mean squared normalized step of coordinate $k$ across calibration batches.
+Combining historical sensitivities with $\overline{u^2}_{gk}$ gives the per-parameter risk costs:
+\begin{align}
+  \mathrm{Cost}_j^L &= \frac{1}{2c_j}\sum_{k=1}^{c_j} \Omega_{t,jk}^\pi\,\overline{u^2}_{jk}, \label{eq:cost_text} \\
+  \mathrm{Cost}_i^V &= \frac{1}{2c_i}\sum_{k=1}^{c_i} \big(\Omega_{t,ik}^\pi + \gamma_Z \Omega_{t,i}^Z\big)\,\overline{u^2}_{ik}. \label{eq:cost_vis}
+\end{align}
+For a noisy vision channel with low gain, the adaptive step energy $\overline{u^2}_{ik}$ interacting with $\Omega_{t,i}^Z$ still imposes a strong cost penalty, deterring wasteful visual drift.
+We next embed these metrics into a two-stage allocation and gating schedule.
+
+\subsection{Text-First Staged Allocation and Selective Vision Gating}
+\label{sec:schedule}
+
+Even with denoised gradients and dual forgetting costs, calibrating vision at task start misses latent visual channels and forcing every task to spend a fixed vision budget hurts tasks where frozen vision already suffices.
+MATC addresses both issues through staged adaptation followed by paired empirical gating.
+
+\paragraph{Text-First Adaptation Stage.}
+At the beginning of task $t$ with total budget $N_T$ training steps, the vision encoder remains frozen at $v^{(0)}$.
+MATC calibrates language MLP units $\mathcal{P}_L$ on a dedicated text calibration split using $\mathrm{Gain}_j^{\mathrm{raw}}$ and $\mathrm{Cost}_j^L$, normalizes positive gains and costs by their within-branch medians ($\widetilde{\mathrm{Gain}}_j^L$, $\widetilde{\mathrm{Cost}}_j^L$), and selects top-scoring positive-gain channels per layer under net score $\widetilde{\mathrm{Gain}}_j^L - \lambda_L \widetilde{\mathrm{Cost}}_j^L$ up to budget $K$ (\cref{app:algorithm}).
+The model then executes $T_0$ actual RLVR updates solely on $\mathcal{S}_t^L$, moving from $(v^{(0)}, l^{(0)})$ to $(v^{(0)}, l^{(T_0)})$.
+Because these $T_0$ steps lie directly on the training trajectory with no discarded optimization, the language decoder adapts answer formatting and updates its visual reading filter $\mathbf{e}_{l^{(0)}} \to \mathbf{e}_{l^{(T_0)}}$ before vision calibration begins, exposing latent vision channels whose initial gradients were suppressed.
+
+\paragraph{Paired Selective Vision Gating and Joint Sparse Training.}
+At the adapted checkpoint $(v^{(0)}, l^{(T_0)})$, MATC calibrates vision MLP units $\mathcal{P}_V$ on a disjoint vision calibration split using \eqref{eq:token_delta}--\eqref{eq:cost_vis}.
+Applying the same within-branch median-normalized ranking $\widetilde{\mathrm{Gain}}_i^V - \lambda_V \widetilde{\mathrm{Cost}}_i^V$ over positive-gain channels yields a candidate set $\mathcal{C}$ of compact vision tickets, nominating $\mathcal{S}_t^{V,\mathrm{vis}}$ from visually grounded gain and $\mathcal{S}_t^{V,\mathrm{raw}}$ from raw gain within budget $K$.
+However, within-branch ranking is invariant to whether the task genuinely requires visual adaptation at all: on tasks where frozen vision is already sufficient, ranking alone would still nominate $K$ vision parameters.
+
+To guarantee automatic fallback to frozen vision whenever opening vision fails to help, MATC evaluates a paired selective gate on a disjoint held-out split $\mathcal{D}_t^{\mathrm{gate}}$ partitioned into $M_{\mathrm{gate}}$ independent image clusters.
+Starting from the identical checkpoint $(v^{(0)}, l^{(T_0)})$, MATC advances the text-only ticket $\mathcal{S}_t^L$ and each candidate joint ticket $\mathcal{S}_t^L \cup \mathcal{S}_t^{V}$ ($\mathcal{S}_t^V \in \mathcal{C}$) for a short trial horizon $h$ steps, and computes the paired per-cluster accuracy difference $d_m = a_m^{\mathrm{cand}} - a_m^{\mathrm{text}} \in [-1, 1]$ on $\mathcal{D}_t^{\mathrm{gate}}$.
+Each candidate is scored by the anytime-valid log-wealth evidence statistic over a fixed betting grid $\mathcal{B} = \{0.25, 0.5, 0.75, 1.0\}$:
+\begin{equation}
+  \log E(\mathrm{cand}) = \log\!\left(
+    \frac{1}{|\mathcal{B}|} \sum_{\beta \in \mathcal{B}}
+    \prod_{m=1}^{M_{\mathrm{gate}}} (1 + \beta d_m)
+  \right).
+  \label{eq:gate_evalue}
+\end{equation}
+A vision candidate passes the selective gate only if its evidence exceeds the multiplicity-adjusted threshold $\log E(\mathrm{cand}) \ge \log(|\mathcal{C}| / \alpha)$ (at level $\alpha = 0.05$ across $|\mathcal{C}|$ candidates) and its mean accuracy improvement exceeds a minimum margin $\delta_{\min} > 0$.
+Among passing candidates within $\delta_{\min}$ of the top accuracy gain, MATC selects the one with lowest predicted forgetting cost; if no candidate passes, MATC sets $\mathcal{S}_t^V = \emptyset$ and continues with the text-only ticket, seamlessly recovering frozen-vision adaptation.
+Finally, the winning branch completes the remaining $N_T - T_0 - h$ RLVR steps under strict bitwise freezing outside the active ticket.
+Upon completing task $t$, MATC updates $(\Omega_{t+1}^\pi, \Omega_{t+1}^Z)$ on $\mathcal{D}_t$ and discards all task data (complete pseudocode and tie-breaking rules appear in \cref{app:gate,app:algorithm}).
+
+\section{Experiments}
+\label{sec:exp}
+
+We evaluate MATC to test four core hypotheses: (i) whether selective vision MLP adaptation breaks the plasticity ceiling of frozen-vision continual RLVR while preserving stability across sequential tasks, (ii) whether MATC outperforms modality-uniform regularization and single-pass sparse calibration, (iii) whether each component (visually grounded token reweighting, visual Jacobian cost $\Omega^Z$, text-first warm-up, and the selective vision gate) contributes measurably, and (iv) whether the selective gate opens vision on visually demanding tasks while keeping ViT frozen when text adaptation suffices.
+Full experimental runs are currently in progress; below we specify our evaluation protocol, benchmarks, baselines, and result tables prepared for reporting completed runs.
+
+\subsection{Experimental Setup}
+\label{sec:exp_setup}
+
+\paragraph{Benchmarks and Image-Clustered Splitting.}
+Our primary benchmark is the seven-task continual VLM sequence from \citet{lai2026rft} (\textsc{ICML7}): ScienceQA \citep{lu2022scienceqa} $\rightarrow$ TextVQA \citep{singh2019textvqa} $\rightarrow$ VizWiz \citep{gurari2018vizwiz} $\rightarrow$ GQA \citep{hudson2019gqa} $\rightarrow$ Geometry3K \citep{lu2021geometry3k} $\rightarrow$ PathVQA \citep{he2020pathvqa} $\rightarrow$ Super-CLEVR \citep{li2023superclevr}.
+This sequence mixes tasks where pretrained vision features largely suffice with domains requiring specialized visual discrimination (scene OCR, blurred assistive photos, geometric diagrams, pathology slides, and synthetic compositional scenes).
+To assess generality on reasoning-intensive sequences, we additionally evaluate on the five-task \textsc{MRCL} benchmark \citep{luo2026cpo}: MedBookVQA $\rightarrow$ Navigation $\rightarrow$ We-Math2 $\rightarrow$ Puzzle $\rightarrow$ FinMME.
+Within every benchmark, we hash raw image bytes via SHA-256 to remove training images colliding with any test split or earlier task, and partition remaining image clusters into four strictly disjoint pools per task: text calibration, vision calibration, paired gate validation ($\mathcal{D}_t^{\mathrm{gate}}$), and RLVR training.
+
+\paragraph{Backbones and Training Protocol.}
+We evaluate on Qwen2.5-VL-3B-Instruct and Qwen2.5-VL-7B-Instruct \citep{bai2025qwen25vl} using single-step on-policy GRPO with learning rate $\eta = 10^{-6}$, KL penalty $\beta_{\mathrm{KL}} = 0.01$ anchored at $\theta_{t-1}$, and a verifiable reward combining answer accuracy ($0.9$) and structured reasoning format ($0.1$, requiring \texttt{<think>...</think>} and \texttt{\textbackslash boxed\{...\}}).
+Both the language and vision ticket budgets are set to $K = 0.5\%$ of total eligible MLP parameters, with text-first warm-up $T_0 = \lceil 0.15 N_T \rceil$, trial horizon $h = 4$, gate significance $\alpha = 0.05$, margin $\delta_{\min} = 0.005$, risk weights $\lambda_L = \lambda_V = 1.0$, $\gamma_Z = 1.0$, and pretrained visual anchor factor $\gamma_0 = 0.5$.
+Complete profile hyperparameters (batch sizes, group rollouts, token caps, and calibration cluster counts) are documented in \cref{app:exp_details}.
+
+\paragraph{Evaluation Metrics.}
+Let $A \in \mathbb{R}^{(T+1) \times T}$ denote the accuracy matrix whose row $0$ records zero-shot accuracy before training and row $t \in \{1, \dots, T\}$ records accuracy on all $T$ tasks immediately after learning task $t$.
+Following standard continual learning practice \citep{lai2026rft,luo2026cpo}, we report four aggregate metrics:
+\begin{itemize}
+  \item \emph{Average Accuracy (AvgAcc):} $\frac{1}{T}\sum_{j=1}^T A_{T,j}$ (higher is better).
+  \item \emph{Forgetting Measure (FM):} $\frac{1}{T}\sum_{j=1}^T (A_{T,j} - \max_{i \in \{j,\dots,T\}} A_{i,j})$ (closer to $0$ is better).
+  \item \emph{Learning Gain (Learn):} $\frac{1}{T}\sum_{j=1}^T (A_{j,j} - A_{j-1,j})$ (higher is better).
+  \item \emph{Backward Forgetting (Forget):} $\frac{1}{T-1}\sum_{j=1}^{T-1} (A_{j,j} - A_{T,j})$ (lower is better).
+\end{itemize}
+We also track the vision open rate (number of tasks where the selective gate opens $\mathcal{S}_t^V \neq \emptyset$) and active parameter counts.
+
+\paragraph{Baselines.}
+We compare MATC against two groups of baselines under identical data splits, prompts, and verifiers.
+First, our controlled same-schedule sparse baselines isolate MATC's vision calibration mechanisms: \emph{Text-Only Ticket} (frozen vision encoder with sparse language MLP tickets), \emph{Single-Pass Joint Ticket} (simultaneous text and vision calibration at $T_0 = 0$ without gating), and \emph{Recal-Vision} (text-first warm-up and selective gating using only raw-gradient vision gain without visual token weighting).
+Second, we compare against broader replay-free continual RLVR methods: \emph{Sequential Full RLVR} (unconstrained ViT and LLM updates), \emph{Frozen-ViT Full LLM RLVR}, \emph{EWC} \citep{kirkpatrick2017ewc}, and \emph{CPO} \citep{luo2026cpo}.
+
+\subsection{Main Continual Learning Results}
+\label{sec:exp_main}
+
+\cref{tab:main_results} summarizes the planned main comparison across \textsc{ICML7} and \textsc{MRCL} on Qwen2.5-VL-7B-Instruct (results on Qwen2.5-VL-3B-Instruct and full per-task accuracy matrices will be reported alongside final multi-seed runs).
+All entries marked with ``--'' denote pending runs under the finalized V7 protocol.
+
+\begin{table}[t]
+  \caption{Main replay-free continual RLVR comparison on Qwen2.5-VL-7B-Instruct across \textsc{ICML7} (7 tasks) and \textsc{MRCL} (5 tasks). Metrics are reported in percentage points. Entries marked ``--'' await completed multi-seed runs.}
+  \label{tab:main_results}
+  \vskip 0.1in
+  \begin{center}
+    \begin{small}
+      \setlength{\tabcolsep}{3.5pt}
+      \begin{tabular}{lccccc}
+        \toprule
+        Method & AvgAcc $\uparrow$ & FM $\uparrow$ & Learn $\uparrow$ & Forget $\downarrow$ & ViT Open \\
+        \midrule
+        \multicolumn{6}{l}{\textit{\textsc{ICML7} (7-task sequence)}} \\
+        Zero-Shot Base & -- & -- & -- & -- & 0/7 \\
+        Sequential Full RLVR & -- & -- & -- & -- & 7/7 \\
+        Frozen-ViT Full LLM & -- & -- & -- & -- & 0/7 \\
+        EWC \citep{kirkpatrick2017ewc} & -- & -- & -- & -- & 7/7 \\
+        CPO \citep{luo2026cpo} & -- & -- & -- & -- & 7/7 \\
+        Text-Only Ticket & -- & -- & -- & -- & 0/7 \\
+        Single-Pass Joint Ticket & -- & -- & -- & -- & 7/7 \\
+        Recal-Vision & -- & -- & -- & -- & --/7 \\
+        MATC (Ours) & -- & -- & -- & -- & --/7 \\
+        \midrule
+        \multicolumn{6}{l}{\textit{\textsc{MRCL} (5-task sequence)}} \\
+        Zero-Shot Base & -- & -- & -- & -- & 0/5 \\
+        Frozen-ViT Full LLM & -- & -- & -- & -- & 0/5 \\
+        CPO \citep{luo2026cpo} & -- & -- & -- & -- & 5/5 \\
+        Text-Only Ticket & -- & -- & -- & -- & 0/5 \\
+        Recal-Vision & -- & -- & -- & -- & --/5 \\
+        MATC (Ours) & -- & -- & -- & -- & --/5 \\
+        \bottomrule
+      \end{tabular}
+    \end{small}
+  \end{center}
+  \vskip -0.1in
+\end{table}
+
+\subsection{Ablation Studies and Diagnostic Analysis}
+\label{sec:exp_ablation}
+
+To isolate the contribution of every component in \cref{sec:metrics,sec:schedule}, \cref{tab:ablation} outlines a systematic ablation on \textsc{ICML7} removing one mechanism at a time while holding the parameter budget $K$, data splits, and random seeds fixed: (i) removing visual token reweighting ($w_{msu}^{\mathrm{vis}} \equiv 1$, matching Recal-Vision), (ii) removing the visual Jacobian sensitivity term ($\gamma_Z = 0$, leaving only behavioral Fisher $\Omega^\pi$), (iii) removing the text-first warm-up stage ($T_0 = 0$), and (iv) disabling the paired selective vision gate (always opening the top-ranked vision ticket).
+
+\begin{table}[t]
+  \caption{Component ablation of MATC on \textsc{ICML7} under identical parameter budget ($K = 0.5\%$) and splits. Entries marked ``--'' await completed runs.}
+  \label{tab:ablation}
+  \vskip 0.1in
+  \begin{center}
+    \begin{small}
+      \setlength{\tabcolsep}{3.5pt}
+      \begin{tabular}{lccccc}
+        \toprule
+        Variant & AvgAcc $\uparrow$ & FM $\uparrow$ & Learn $\uparrow$ & Forget $\downarrow$ & ViT Open \\
+        \midrule
+        MATC (Full) & -- & -- & -- & -- & --/7 \\
+        w/o Visual Token Weighting & -- & -- & -- & -- & --/7 \\
+        w/o Visual Jacobian $\Omega^Z$ & -- & -- & -- & -- & --/7 \\
+        w/o Text-First ($T_0 = 0$) & -- & -- & -- & -- & --/7 \\
+        w/o Selective Vision Gate & -- & -- & -- & -- & 7/7 \\
+        \bottomrule
+      \end{tabular}
+    \end{small}
+  \end{center}
+  \vskip -0.1in
+\end{table}
+
+Beyond aggregate accuracy and forgetting, our experimental protocol logs three diagnostic quantities to verify the mechanisms in \cref{sec:diagnosis} directly: (1) calibration step-level SNR and gradient alignment across halves $A$ and $B$ before versus after visually grounded token reweighting, (2) representation drift $\|Z_{v^{(N)}}(I_{\mathrm{old}}) - Z_{v^{(0)}}(I_{\mathrm{old}})\|_F$ on prior-task images with versus without $\Omega^Z$ and selective gating, and (3) per-task gate activation decisions paired with wall-clock time and peak VRAM overhead across the seven-task stream.
+
+% =============================================================================
+% REMAINING SECTIONS LEFT BLANK PER CURRENT DRAFT SCOPE
+% =============================================================================
+% \section{Conclusion}
+% \section*{AI Disclosure Statement}
+% \section*{Impact Statement}
+
+\bibliography{references}
+\bibliographystyle{icml2027}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% APPENDIX STUBS (LEFT BLANK PER CURRENT DRAFT SCOPE; LABELS KEPT FOR VALID REFS)
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\newpage
+\appendix
+\onecolumn
+
+\section{RLVR Surrogate Objective and Reward Formatting}
+\label{app:rlvr}
+% [To be completed]
+
+\section{Structured MLP Units and Bitwise Freezing}
+\label{app:units}
+% [To be completed]
+
+\section{Proofs of Diagnostic Results}
+\label{app:proofs}
+% [To be completed]
+
+\section{Token Weight Normalization and Rademacher Jacobian Estimator}
+\label{app:estimators}
+% [To be completed]
+
+\section{Paired Selective Vision Gate Details}
+\label{app:gate}
+% [To be completed]
+
+\section{Full MATC Algorithm}
+\label{app:algorithm}
+% [To be completed]
+
+\section{Experimental Profile Hyperparameters}
+\label{app:exp_details}
+% [To be completed]
+
+\end{document}
