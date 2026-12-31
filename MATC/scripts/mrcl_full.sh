@@ -29,10 +29,10 @@ for seed in "${seeds[@]}"; do
   done_runs=()
   for method in "${methods[@]}"; do
     dest="$root/$method-s$seed"
-    resume=()
-    if [[ -f "$dest/config.json" ]]; then resume=(--resume); fi
+    output=(--output-dir "$dest")
+    if [[ -f "$dest/config.json" ]]; then output+=(--resume); fi
     "${runner[@]}" run.py train "${base[@]}" --method "$method" --seed "$seed" \
-      --output-dir "$dest" "${resume[@]}" "$@"
+      "${output[@]}" "$@"
     done_runs+=("$dest")
     all+=("$dest")
     python run.py table "${done_runs[@]}" --out "$root/table-s$seed.md"

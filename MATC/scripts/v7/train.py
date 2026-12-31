@@ -115,7 +115,11 @@ class Run:
             before = self.policy.tokens, self.policy.completions, self.policy.truncated
             rows = rows[dp.rank() :: dp.world()]
             scores = []
-            chunk = 64 * self.a.gen_batch
+            chunk = (
+                256
+                if getattr(self.a, "engine", "hf") == "vllm"
+                else 64 * self.a.gen_batch
+            )
             for pos in range(0, len(rows), chunk):
                 _, part = self.policy.sample(
                     rows[pos : pos + chunk], 0.0 if self.a.profile == "full" else 0.5
@@ -468,19 +472,19 @@ def configure(a, device, revision):
         old = json.loads(cfg.read_text())
         # Older checkpoints predate the optional probes.
         old.setdefault("world_size", 1)
+        old.setdefault("engine", "hf")
+        old.setdefault("bucket", False)
+        old.setdefault("eager", False)
         old.setdefault("lr", 1e-6)
         old.setdefault("epochs", None)
         old.setdefault("reward", "v7")
         old.setdefault("diagnostics", False)
         if not a.diagnostics:
             old.setdefault("diag_images", a.diag_images)
-        diff = [
-            k
-            for k in data
-            if old.get(k) != data[k]
-            and k
-            not in ("device", "data_dir", "output_dir", "gen_batch", "micro_batch")
-        ]
+        mutable = {"device", "data_dir", "output_dir"}
+        if old["engine"] == "hf" and not old["bucket"]:
+            mutable.update(("gen_batch", "micro_batch"))
+        diff = [k for k in data if old.get(k) != data[k] and k not in mutable]
         if diff:
             raise SystemExit(f"Incompatible resume settings: {diff}")
     elif a.resume:
@@ -510,18 +514,40 @@ def train(a, schedule):
     tr, te = read_data(a)
     if not dp.rank():
         dp.barrier()
-    if (a.output_dir / "config.json").exists() and not a.resume:
+    if (
+        a.command == "train"
+        and (a.output_dir / "config.json").exists()
+        and not a.resume
+    ):
         raise SystemExit("Existing run. Use --resume or set a new --output-dir.")
     try:
         model, processor = load_backbone(a)
         dp.barrier()
-        if not dp.rank():
+        p = Policy(model, processor, a)
+        if a.engine == "vllm":
+            from .engine import VERSION, Rollouts
+
+            a.vllm = VERSION
+        if a.command == "train" and not dp.rank():
             configure(a, torch.cuda.get_device_name(), model.config._commit_hash)
         dp.barrier()
-        Run(a, Policy(model, processor, a), schedule).execute(tr, te)
+        try:
+            if a.engine == "vllm":
+                p.engine = Rollouts(p)
+                from .speed import check_decoder
+
+                check_decoder(p, tr[next(iter(tr))]["fit"][:3])
+            if a.command == "speed":
+                from .speed import benchmark
+
+                return benchmark(p, tr, schedule)
+            Run(a, p, schedule).execute(tr, te)
+        finally:
+            if p.engine is not None:
+                p.engine.close()
     except torch.cuda.OutOfMemoryError as e:
         raise SystemExit(
-            "CUDA OOM. Free the GPU, reduce --gen-batch and --micro-batch. Use --resume if config.json exists. Changing token caps requires a new output directory."
+            "CUDA OOM. Try a smaller --micro-batch, --gen-batch and (vLLM) --kv-gib with a fresh output directory. Keep the protocol and token cap unchanged."
         ) from e
 
 

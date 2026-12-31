@@ -37,6 +37,11 @@ KEYS = (
     "h",
     "history",
     "world_size",
+    "engine",
+    "bucket",
+    "kv_gib",
+    "eager",
+    "vllm",
 )
 METRICS = ["MFT", "MFN", "MTA", "Learn", "Forget", "FM"]
 
@@ -68,7 +73,14 @@ def compare(paths, out=None):
             raise ValueError(f"Incomplete run: {path}")
         if r["tasks"] != list(SEQUENCES[c["benchmark"]]):
             raise ValueError("Task order mismatch")
-        for key, val in {"world_size": 1, "lr": 1e-6, "reward": "v7"}.items():
+        for key, val in {
+            "engine": "hf",
+            "bucket": False,
+            "eager": False,
+            "world_size": 1,
+            "lr": 1e-6,
+            "reward": "v7",
+        }.items():
             c.setdefault(key, val)
         settings = {k: c.get(k) for k in KEYS}
         settings["retained"] = [item["steps"] for item in r["reports"]]
@@ -100,7 +112,7 @@ def compare(paths, out=None):
     lines = [
         f"# {c['benchmark']} · {c['model']} · {c['profile']} · seeds {seeds}",
         "",
-        f"Steps {settings['retained']} · {c['batch']} × G={c['group']} · LR {c['lr']} · cap {c['max_new_tokens']} · test {c['eval_limit'] or 'all'} · {c['reward']}",
+        f"{c['engine']} · {c['world_size']} GPU · Steps {settings['retained']} · {c['batch']} × G={c['group']} · LR {c['lr']} · cap {c['max_new_tokens']} · test {c['eval_limit'] or 'all'} · {c['reward']}",
         "",
         row(header),
         row(["---"] + ["---:"] * (len(header) - 1)),

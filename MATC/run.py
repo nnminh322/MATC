@@ -44,6 +44,7 @@ def arguments(argv=None):
         ("check", "Inspect local splits and verify images"),
         ("plan", "Estimate work without a GPU or a download"),
         ("train", "Train and evaluate on CUDA"),
+        ("speed", "Time real MRCL updates in memory, without creating a run"),
     ]:
         s = sub.add_parser(name, help=help_text)
         s.add_argument(
@@ -53,7 +54,7 @@ def arguments(argv=None):
         s.add_argument(
             "--sample", action="store_true", help="Small first-shard subset, smoke only"
         )
-        if name in ("data", "train"):
+        if name in ("data", "train", "speed"):
             s.add_argument("--workers", type=integer, default=3)
             s.add_argument(
                 "--keep-raw",
@@ -113,6 +114,25 @@ def arguments(argv=None):
             "history",
         ):
             s.add_argument("--" + flag, type=integer)
+        s.add_argument("--engine", choices=["hf", "vllm"], default="hf")
+        s.add_argument("--kv-gib", type=integer, help="vLLM KV cache per GPU")
+        s.add_argument(
+            "--eager", action="store_true", help="Disable vLLM graph capture"
+        )
+        s.add_argument(
+            "--bucket",
+            action="store_true",
+            help="Group similar answer lengths for backward and bound FP32 logit memory",
+        )
+        if name == "speed":
+            s.add_argument("--timed-steps", type=integer, default=2)
+            s.add_argument(
+                "--speed-tasks",
+                nargs="+",
+                choices=SEQUENCES["mrcl"],
+                default=["MedBookVQA", "We-Math2"],
+            )
+            s.set_defaults(profile="full", benchmark="mrcl")
         if name == "plan":
             s.add_argument(
                 "--local", action="store_true", help="Use actual post-split sizes"
@@ -156,6 +176,17 @@ def arguments(argv=None):
     a.backbone = a.backbone or ("q3-4b" if full else None)
     a.backbone = a.backbone or ("7b" if a.profile == "main" else "3b")
     a.model = a.model_path or MODELS[a.backbone]
+    if a.command == "speed" and (not full or a.method != "matc" or a.diagnostics):
+        p.error("speed times full MRCL with representative MATC tickets")
+    if a.engine == "vllm":
+        if not full or a.backbone != "q3-4b":
+            p.error("The vLLM bridge targets MRCL full with q3-4b")
+        a.kv_gib = a.kv_gib or 12
+        a.gen_batch = a.gen_batch or 64
+        a.micro_batch = a.micro_batch or 4
+        a.bucket = True
+    elif a.eager or a.kv_gib:
+        p.error("--eager and --kv-gib require --engine vllm")
     fields = [
         "batch",
         "group",
@@ -279,6 +310,10 @@ def plan(a):
     )
     if a.from_run:
         cfg = json.loads((a.from_run / "config.json").read_text())
+        cfg.setdefault("engine", "hf")
+        cfg.setdefault("bucket", False)
+        cfg.setdefault("eager", False)
+        cfg.setdefault("kv_gib", None)
         mismatches = [
             k
             for k in (
@@ -290,6 +325,10 @@ def plan(a):
                 "micro_batch",
                 "max_new_tokens",
                 "image_tokens",
+                "engine",
+                "bucket",
+                "eager",
+                "kv_gib",
             )
             if cfg[k] != getattr(a, k)
         ]
@@ -309,11 +348,23 @@ def plan(a):
     print(
         f"Batch {a.batch} x G={a.group} | gen {a.gen_batch} | backward {a.micro_batch} | cap {a.max_new_tokens} | image tokens {a.image_tokens}"
     )
-    print(f"lr={a.lr:g} reward={a.reward} H={a.h} full test={not a.eval_limit}")
+    print(
+        f"engine={a.engine} bucket={a.bucket} lr={a.lr:g} reward={a.reward} H={a.h} full test={not a.eval_limit}"
+    )
     print("Projected completions incl. all candidates:", work)
     print(
         f"{count:,} completions x {avg:.1f} mean tokens. Times exclude setup and downloads."
     )
+    if a.profile == "full" and not a.tokens_per_sec and not a.from_run:
+        print(
+            "Required end-to-end throughput across all GPUs, NOT a hardware prediction:"
+        )
+        for hours in [24, 48, 72]:
+            print(
+                f"  {hours} hour budget -> {math.ceil(count * avg / (hours * 3600)):,} effective tok/s"
+            )
+        print("Use run.py speed to measure fit steps on the actual server.")
+        rates = []
     for speed in rates:
         print(
             f"  {speed:.1f} effective tok/s -> {count * avg / speed / 3600:.2f} hours"
@@ -370,7 +421,13 @@ def main():
         return check(a)
     if a.command == "plan":
         return plan(a)
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if a.engine == "vllm":
+        # CUDA IPC needs standard allocations. Do this before any CUDA contexts exist.
+        for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+            if "expandable_segments:True" in os.environ.get(key, "").replace(" ", ""):
+                raise SystemExit(f"Unset {key} for vLLM CUDA IPC")
+    else:
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     from scripts.v7 import parallel
     from scripts.v7.train import train

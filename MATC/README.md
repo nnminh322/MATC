@@ -1,5 +1,79 @@
 # MATC: Modality-Aware Ticket Calibration for Continual VLM Reasoning
 
+<a id="mrcl-rtx"></a>
+## MRCL full trên 1–2 RTX PRO 6000 96 GB
+
+**Đo trước khi đặt lịch dài.** Backend vLLM là tùy chọn thử nghiệm cho Qwen3-VL-4B-Instruct, Linux và một máy có 1–2 GPU. Các kiểm thử CPU dùng Qwen3-VL thu nhỏ. Chưa có số đo CUDA IPC, mức dùng VRAM hay tốc độ thực trên RTX PRO 6000. HF vẫn là mặc định của `run.py train`.
+
+### 1. Môi trường riêng cho vLLM
+
+Chạy từ thư mục có `run.py`. Dùng Python 3.11 và driver NVIDIA tương thích wheel CUDA của vLLM 0.17.1. Giữ môi trường cũ để chạy chẩn đoán 3B. Cần cho phép hai tiến trình của cùng người dùng chia sẻ CUDA IPC trên từng GPU.
+
+```bash
+git pull --ff-only origin main
+python3.11 -m venv .venv-vllm
+source .venv-vllm/bin/activate
+python -m pip install -U pip
+python -m pip install -r requirements-vllm.txt
+python -m pip check
+unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF
+nvidia-smi
+python -c 'import torch, vllm; print(torch.__version__, vllm.__version__, torch.cuda.device_count()); assert torch.cuda.is_bf16_supported()'
+```
+
+### 2. Đo cả bước học
+
+Chạy lệnh tương ứng với máy. Để đo mức tăng tốc của GPU thứ hai, chạy cả hai lần lượt khi máy rảnh. Script tải phần dữ liệu còn thiếu. Có thể đặt `DATA_DIR=/data/matc/data` nếu thư mục hiện tại không chứa index cũ.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 GPUS=1 bash scripts/mrcl_rtx.sh speed 2>&1 | tee speed-1.log
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 bash scripts/mrcl_rtx.sh speed 2>&1 | tee speed-2.log
+```
+
+Mặc định đo từng task MRCL bằng 1 bước làm nóng và 2 bước có tính giờ. Dùng `speed --speed-tasks MedBookVQA --timed-steps 1` để kiểm tra nhanh đường chạy. Tăng lên `--timed-steps 5` để giảm nhiễu. Lệnh đo dùng các prompt trong fit, mở các kênh đại diện cả Vision và Text theo ngân sách, thực hiện rollout, chấm, forward reference, backward và Adam thật. Mỗi task bắt đầu lại từ model gốc. Không ghi ticket, không sửa run cũ, không tạo điểm benchmark.
+
+| Trường log | Cách đọc |
+|---|---|
+| `rollout_reward_s` | Thời gian sinh và chấm, gồm đồng bộ trọng số, mã hoá ảnh và thời gian chờ rank chậm |
+| `backward_ref_s` | Forward của reference, forward và backward của policy |
+| `optimizer_s` | Đồng bộ gradient và cập nhật Adam |
+| `total_s`, `mean_tokens`, `fit_tok_s` | Thời gian bước, độ dài trung bình và thông lượng toàn cụm. Không cộng số token/s của hai rank |
+| `trainer_peak_gib`, `device_used_end_gib` | Đỉnh cấp phát của trainer và tổng bộ nhớ GPU đang dùng ở cuối bước. Theo dõi thêm `nvidia-smi` để quan sát worker |
+| `Fit-only projection` | Tổng 300 × thời gian bước MedBookVQA và 600 × thời gian bước từng task còn lại. Chỉ in khi đã đo cả năm task |
+
+Ước lượng này chưa tính calibration, trial bổ sung, gate, Fisher, 6 lượt test, I/O và khởi động. Câu trả lời có thể dài hơn sau khi học. Để đủ 48 giờ cho 2.700 bước, trung bình phải dưới 64 giây/bước và còn phải dành thời gian cho phần ngoài fit. Sau task đầu, xem `effective_tok_s` trong `events.jsonl` để tính cả phần ngoài fit. Thử nghiệm tốc độ không đảm bảo mọi chặng hiệu chuẩn đều vừa VRAM.
+
+### 3. Chạy bảng so sánh
+
+Ví dụ chạy MATC trước rồi thêm hai đối chứng quan trọng nhất, giữ cùng thư mục và tùy chọn. Muốn chạy một GPU thì đổi thành `CUDA_VISIBLE_DEVICES=0 GPUS=1` cho toàn bộ các hàng.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS=matc bash scripts/mrcl_rtx.sh train
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS="matc text raw2" bash scripts/mrcl_rtx.sh train
+cat runs/mrcl-vllm-2gpu/table-s42.md
+```
+
+Để chạy cả sáu hàng tuần tự và tiếp tục các hàng đã có, dùng lệnh sau. Kiểm tra RAM và SSD cho dense ở [phần tài nguyên](#mrcl-full) trước khi chạy. Dense có FP32 master và Adam riêng trên CPU **mỗi rank**. Với hai GPU, chỉ riêng hai tiến trình dense có thể cần 192–256 GiB RAM hệ thống.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 SEEDS=42 bash scripts/mrcl_rtx.sh train
+```
+
+Nếu thiếu VRAM, thử `speed --gen-batch 32 --micro-batch 2 --kv-gib 8`, rồi thêm cùng bộ cờ vào `train`. Nếu lỗi CUDA Graph, thử thêm `--eager`. Chọn `OUT=runs/mrcl-vllm-2gpu-b32` mới khi thay cấu hình. Nếu CUDA IPC hoặc vLLM không hoạt động, vẫn có thể dùng HF với gom độ dài và backward theo nhóm.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python -m torch.distributed.run --standalone --nproc_per_node=2 run.py speed --download --bucket --gen-batch 16 --micro-batch 4 --speed-tasks MedBookVQA Navigation We-Math2 Puzzle FinMME
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 OUT=runs/mrcl-hf-2gpu METHODS="matc text raw2" bash scripts/mrcl_full.sh --bucket --gen-batch 16 --micro-batch 4
+```
+
+### 4. Giao thức và giới hạn
+
+- Mỗi GPU chạy một trainer và một worker vLLM. Hai GPU chia theo prompt, mỗi GPU nhận 16 prompt × 8 rollout mỗi bước fit. Không dành riêng GPU thứ hai cho inference. Một số việc như calibration và Fisher vẫn chạy lặp trên các GPU.
+- `--gen-batch 64` là số chuỗi tối đa chạy đồng thời trên mỗi worker, `--kv-gib 12` là dung lượng KV mỗi GPU. Tám câu cùng prompt dùng chung đầu vào ảnh và các request được xếp lịch liên tục. ViT và merger hiện tại của trainer tạo đặc trưng ảnh gồm cả DeepStack. Trước mỗi nhóm request, worker nạp lại các trọng số decoder qua CUDA IPC và xoá cache KV, encoder. Trainer chờ sinh xong mới cập nhật. Không dùng policy trễ một bước.
+- `--micro-batch 4` và `--bucket` gom các chuỗi có độ dài gần nhau sau khi tính advantage, giữ đúng chỉ số gốc của từng câu, trọng số thị giác và mẫu số token toàn cục. Phép tính log-probability dùng FP32 theo từng đoạn 256 vị trí. **256 ở đây chỉ là kích thước xử lý nội bộ. Trần sinh vẫn là 2.048 token.**
+- Chương trình đối chiếu ID prompt, số câu và điều kiện dừng. Khi khởi động, chương trình so token greedy với logits HF trên 3 prompt fit, dừng nếu chênh trên 1 logit. `speed` kiểm tra thêm sau bước làm nóng. Đây là kiểm tra lỗi lớn. Khác biệt kernel, thứ tự cộng gradient và RNG có thể làm thay đổi rollout, ticket và kết quả dù cùng seed. Không trộn backend, số GPU hay tham số thực thi khác nhau trong một bảng.
+- Giữ nguyên MATC, ngân sách 32 × 8, 300/600 bước, LR 5e-6, sampling, dữ liệu, prompt, reward và test của profile full. Các khác biệt với CPO về optimizer, lịch LR, KL và tái sử dụng rollout vẫn tồn tại. Xem [giao thức đầy đủ](#mrcl-full). So sánh trực tiếp giữa các hàng tự chạy. Số paper chỉ để tham khảo.
+
 <a id="mrcl-replay"></a>
 ## MRCL · chẩn đoán checkpoint đã có
 
@@ -124,7 +198,7 @@ Có thể điều chỉnh `--lr`, `--steps` hoặc `--epochs` (chọn một gi�
 
 ### Dự toán tài nguyên trước khi đặt lịch
 
-- Một lượt MATC mặc định có 691.200 câu train và tối đa khoảng 781.228 câu gồm calibration, trial, gate, history và test. Với độ dài trung bình 512 token và 200 token/giây hiệu dụng toàn máy, thời gian ước tính là 556 giờ cho một phương pháp, một seed. Đây là ví dụ tính toán. Dùng thông lượng thực đo, không lấy tốc độ model 3B làm tốc độ 4B. Không nhân tốc độ một GPU với tám mà chưa đo.
+- Một lượt MATC mặc định có 691.200 câu train và tối đa khoảng 781.228 câu gồm calibration, trial, gate, history và test. Với trung bình 512 token/câu, để xong một hàng trong 48 giờ cần khoảng 2.315 token/giây hiệu dụng toàn máy. Con số 556 giờ trước đây giả định máy chỉ xử lý 200 token/giây. Dùng thông lượng thực đo, không lấy tốc độ model 3B làm tốc độ 4B. Không nhân tốc độ một GPU với tám mà chưa đo.
 - Khuyến nghị GPU 96 GiB cho lần đầu 4B. Mức VRAM thực phụ thuộc độ dài và backend. Khi thiếu VRAM, giảm `--gen-batch 2 --micro-batch 1`, giữ batch toàn cục. Chọn cùng kích thước cho các hàng đối chiếu. Qwen3 8B cần đo bộ nhớ riêng.
 - Với 4B, dự trù 96–128 GiB RAM hệ thống cho mỗi tiến trình dense vì có khoảng 4,44 tỷ tham số cùng master, gradient và hai moment FP32. Mỗi tiến trình torchrun có bản riêng. Hàng này cần khoảng 200–250 GiB SSD trống mỗi seed tính cả checkpoint tạm. Các hàng sparse lưu cả Fisher theo tọa độ trong last.pt, nên dành thêm khoảng 100 GiB mỗi seed cho cả năm hàng sparse và dự trù riêng cache model, dữ liệu. Nếu thiếu RAM hoặc SSD, chạy sparse trước.
 - Dùng `python run.py plan --benchmark mrcl --profile full --tokens-per-sec 200 --mean-tokens 512` để thay hai giả định trên. Cần GPU CUDA có BF16 cho train, audit và branch. Các test CPU trong repo không xác nhận tốc độ, VRAM hay tính ổn định trên NCCL.

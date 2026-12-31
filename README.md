@@ -1,5 +1,16 @@
 # MATC V7 · Hướng dẫn chạy từ A đến Z
 
+## Đo tốc độ MRCL trên RTX PRO 6000
+
+[Hướng dẫn vLLM cho một hoặc hai GPU](MATC/README.md#mrcl-rtx) có lệnh cài riêng, đo cả bước học trên 5 task, chạy bảng và phương án HF dự phòng. Đây là backend thử nghiệm cho Qwen3-VL-4B. Chưa đo trên phần cứng 96 GB. Sau khi cài, chạy từ thư mục chứa `run.py`.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 bash scripts/mrcl_rtx.sh speed
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS="matc text raw2" bash scripts/mrcl_rtx.sh train
+```
+
+Đổi thành `CUDA_VISIBLE_DEVICES=0 GPUS=1` khi dùng một GPU. Bỏ `METHODS` để chạy đủ sáu hàng. Giữ 32 prompt × 8 rollout mỗi bước toàn cụm, trần 2.048 token, lịch 300/600 bước và test đầy đủ.
+
 ## MRCL · chạy lại checkpoint 3B và lập bảng Qwen3-VL-4B
 
 Chạy từ thư mục `MATC/` có `run.py`. Server dùng repo cũ có thể cập nhật ngay tại đây. Nếu cài mới, làm mục 1–2 bên dưới trước.

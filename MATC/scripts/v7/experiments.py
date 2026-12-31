@@ -77,6 +77,12 @@ def source(opts):
         a.model = opts.model_path
     if opts.limit:
         a.eval_limit = opts.limit
+    if cfg.get("engine") == "vllm":
+        print(
+            "Checkpoint replay uses the HF decoder. Sampling and gate scores may differ from the vLLM source."
+        )
+        a.gen_batch = 4
+        a.engine = "hf"
     if opts.gen_batch:
         a.gen_batch = opts.gen_batch
     if cfg["datasets"] != {k: m["rev"] for k, m in catalog(a.benchmark).items()}:

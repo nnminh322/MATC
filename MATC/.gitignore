@@ -175,3 +175,4 @@ plots/
 /data/
 /runs/
 /.venv-v7/
+/.venv-vllm/

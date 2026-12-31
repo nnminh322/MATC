@@ -114,6 +114,7 @@ class Policy:
         self.patch = 32 if a.backbone.startswith("q3") else 28
         self.mode = "train" if a.profile == "full" else "v7"
         self.capture = None
+        self.engine = None
         self.answer_adv = None
         self.ref = None
         self.tokens = self.completions = 0
@@ -208,6 +209,8 @@ class Policy:
 
     def _sample(self, rows, temp):
         self.model.eval()
+        if self.engine is not None:
+            return self._continuous_sample(rows, temp)
         answers = []
         metrics = []
         cfg = self.model.config
@@ -245,47 +248,69 @@ class Policy:
             decoded = self.processor.batch_decode(
                 out, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )
-            base = [score(t, r) for t, r in zip(decoded, group)]
-            if self.mode == "eval":
-                from .mrcl import evaluate
+            metrics.extend(self._scores(decoded, group, lengths, stop.any(1).tolist()))
+        return answers, torch.tensor(metrics, dtype=torch.float32, device=self.device)
 
-                base = [
-                    (v, fmt, ex)
-                    for v, (_, fmt, ex) in zip(evaluate(decoded, group), base)
-                ]
-            elif self.mode == "train" and self.a.reward == "mrcl":
-                from .mrcl import train_rewards
+    def _scores(self, decoded, group, lengths, stopped):
+        base = [score(t, r) for t, r in zip(decoded, group)]
+        if self.mode == "eval":
+            from .mrcl import evaluate
 
-                acc, penalty = train_rewards(decoded, group)
-                base = [(v, b, z[2]) for v, b, z in zip(acc, penalty, base)]
-            metrics.extend(base)
-            if self.capture is not None:
-                self.capture.extend(
-                    {"text": t, "tokens": int(n), "truncated": not eos}
-                    for t, n, eos in zip(decoded, lengths, stop.any(1).tolist())
-                )
+            base = [
+                (v, fmt, ex) for v, (_, fmt, ex) in zip(evaluate(decoded, group), base)
+            ]
+        elif self.mode == "train" and self.a.reward == "mrcl":
+            from .mrcl import train_rewards
+
+            acc, penalty = train_rewards(decoded, group)
+            base = [(v, b, z[2]) for v, b, z in zip(acc, penalty, base)]
+        if self.capture is not None:
+            self.capture.extend(
+                {"text": t, "tokens": int(n), "truncated": not eos}
+                for t, n, eos in zip(decoded, lengths, stopped)
+            )
+        return base
+
+    def _continuous_sample(self, rows, temp):
+        seqs = self.engine.generate(self, rows, temp)
+        eos = set(self.eos.tolist())
+        lengths = list(map(len, seqs))
+        stopped = [y[-1] in eos for y in seqs]
+        self.tokens += sum(lengths)
+        self.completions += len(rows)
+        self.truncated += len(rows) - sum(stopped)
+        decoded = self.processor.batch_decode(
+            seqs, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+        metrics = self._scores(decoded, rows, lengths, stopped)
+        flat = torch.tensor([t for seq in seqs for t in seq], device=self.device)
+        answers = list(flat.split(lengths))
         return answers, torch.tensor(metrics, dtype=torch.float32, device=self.device)
 
     def logp(self, model, inputs, y, mask):
         prompt = {**inputs}
         for key, more in [("input_ids", y), ("attention_mask", mask)]:
             prompt[key] = torch.cat([inputs[key], more.long()], 1)
-        logits = (
-            model(**prompt, use_cache=False, logits_to_keep=y.size(1) + 1)
-            .logits[:, :-1]
-            .float()
-        )
+        logits = model(**prompt, use_cache=False, logits_to_keep=y.size(1) + 1).logits[
+            :, :-1
+        ]
+        if getattr(self.a, "bucket", False):
+            return TokenLogP.apply(logits, y)
+        logits = logits.float()
         return logits.gather(-1, y[..., None]).squeeze(-1) - logits.logsumexp(-1)
 
     def chunks(self, rows, answers):
         # Right-pad only the local answers. Prompt padding is on the left.
+        order = range(len(rows))
+        if getattr(self.a, "bucket", False):
+            order = sorted(order, key=lambda j: len(answers[j]))
         for start in range(0, len(rows), self.a.micro_batch):
-            idx = slice(start, start + self.a.micro_batch)
-            local = answers[idx]
+            idx = list(order[start : start + self.a.micro_batch])
+            local = [answers[j] for j in idx]
             y = pad_sequence(local, batch_first=True, padding_value=self.pad)
             lengths = torch.tensor([len(x) for x in local], device=y.device)
             mask = torch.arange(y.size(1), device=y.device)[None, :] < lengths[:, None]
-            yield idx, self.encode(rows[idx]), y, mask
+            yield idx, self.encode([rows[j] for j in idx]), y, mask
 
     def rollout(self, prompts, vis=False):
         g = self.a.group
@@ -320,7 +345,7 @@ class Policy:
                     if not hook.invoked_count:
                         raise RuntimeError("Visual intervention did not run")
                     delta[idx, : y.size(1)] = (lp - flat).abs()
-                    valid[idx, : y.size(1)] = mask
+                    valid[idx, : y.size(1)] = mask.float()
                 if self.a.diagnostics:
                     stats.update(concentration(delta, valid))
                 weights = compute_visual_token_weights(delta, valid, group_size=g)
@@ -365,3 +390,31 @@ class Policy:
             signs = torch.empty_like(normalized).bernoulli_().mul_(2).sub_(1)
             total = total + (normalized * signs).sum()
         total.backward()
+
+
+class TokenLogP(torch.autograd.Function):
+    """Keep BF16 logits, computing exactly the same FP32 reduction in short strips."""
+
+    @staticmethod
+    def forward(ctx, logits, y):
+        out = logits.new_empty(y.shape, dtype=torch.float32)
+        normalizer = torch.empty_like(out)
+        for j in range(0, y.shape[1], 256):
+            sl = slice(j, j + 256)
+            x = logits[:, sl].float()
+            normalizer[:, sl] = x.logsumexp(-1)
+            out[:, sl] = x.gather(-1, y[:, sl, None]).squeeze(-1) - normalizer[:, sl]
+        ctx.save_for_backward(logits, y, normalizer)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        logits, y, normalizer = ctx.saved_tensors
+        result = torch.empty_like(logits)
+        for j in range(0, y.shape[1], 256):
+            sl = slice(j, j + 256)
+            g = grad[:, sl, None]
+            prob = (logits[:, sl].float() - normalizer[:, sl, None]).exp_()
+            prob.mul_(-g).scatter_add_(-1, y[:, sl, None], g)
+            result[:, sl] = prob
+        return result, None
