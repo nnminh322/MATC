@@ -1,0 +1,21 @@
+# Reference papers (excluded from git)
+survey_paper/
+
+# Python / pytest caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# OS & editor clutter
+.DS_Store
+.ipynb_checkpoints/
+.vscode/
+
+# Training / evaluation artifacts
+checkpoints*/
+results*/
+*.log
+*.pt
+*.safetensors
