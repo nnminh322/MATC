@@ -1,0 +1,185 @@
+# MATC V7 · Hướng dẫn chạy từ A đến Z
+
+MATC chọn các kênh MLP để cập nhật khi học liên tục trên mô hình Vision–Language. Mỗi task bắt đầu bằng việc học Text. Sau đó MATC thử các ticket Vision và chỉ giữ nhánh vượt qua phép so với tiếp tục học Text trên một tập ảnh riêng.
+
+**Lượt đầu trên một GPU 96 GB** nên chạy Geometry3K để kiểm tra cài đặt, sau đó chạy `icml7` với Qwen2.5-VL-7B-Instruct và `fast`. Mục 1–5 là đường chạy chính. Mục 6–8 hướng dẫn tiếp tục sau khi ngắt, đọc bảng kết quả và lập lịch dài.
+
+[Script chính](MATC/run.py) · [Cấu hình và giao thức V7](MATC/README.md) · [Phiên bản dữ liệu](MATC/scripts/v7/icml7.json) · [Bài ICML 2026](https://proceedings.mlr.press/v306/lai26h.html)
+
+## 1. Chuẩn bị server và clone
+
+Dùng Bash trên Linux, Git, curl, Python 3.11 hoặc 3.12 có `venv` và một GPU NVIDIA hỗ trợ BF16. Ví dụ dưới đây dùng Python 3.11. Với 7B nên dự trù 96–128 GB RAM hệ thống và khoảng 150 GB SSD trống cho dữ liệu, model và một lượt chạy. Nếu giữ cả ba lượt để so sánh, nên có khoảng 220 GB trống.
+
+```bash
+git clone https://github.com/nnminh322/MATC.git matc-v7
+cd matc-v7/MATC
+git rev-parse HEAD
+python3.11 --version
+curl --version
+nvidia-smi
+df -h .
+free -h
+```
+
+**Các lệnh tiếp theo chạy ở `matc-v7/MATC/`, nơi có `run.py`.** Nếu đã clone, vào thư mục gốc repo, chạy `git pull --ff-only origin main` trên nhánh `main` rồi `cd MATC`. Ghi lại mã commit để đối chiếu các lượt chạy.
+
+## 2. Cài môi trường V7 và kiểm tra GPU
+
+Tạo môi trường riêng cho Qwen2.5-VL. Ví dụ dùng [bộ wheel PyTorch CUDA 12.8](https://pytorch.org/get-started/previous-versions/). Nếu server có nhiều GPU, thay số `0` bằng ID GPU muốn sử dụng.
+
+```bash
+python3.11 -m venv .venv-v7
+source .venv-v7/bin/activate
+export CUDA_VISIBLE_DEVICES=0
+python -m pip install --upgrade pip
+python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-v7.txt pytest
+python -m pip check
+python - <<'PY'
+import torch
+assert torch.cuda.is_available(), "PyTorch chưa nhận GPU CUDA"
+assert torch.cuda.is_bf16_supported(), "GPU chưa hỗ trợ BF16"
+free, total = torch.cuda.mem_get_info()
+print(torch.cuda.get_device_name(0), f"{free/2**30:.1f}/{total/2**30:.1f} GiB VRAM trống")
+PY
+python -m pytest -q tests/test_v7.py
+python run.py train --help
+```
+
+Bộ kiểm tra V7 dùng mô hình thu nhỏ và dữ liệu giả lập, chạy được trên CPU. Lệnh `train` kiểm tra VRAM trống trước khi nạp model, tối thiểu 42 GiB cho 3B và 76 GiB cho 7B. Đỉnh sử dụng thực tế còn phụ thuộc độ dài prompt, ảnh và câu trả lời.
+
+## 3. Chạy thử một task
+
+Lệnh sau tải khoảng 54 MB dữ liệu Geometry3K. Lần đầu chạy, Transformers còn tải trọng số 7B vào cache Hugging Face. Nếu đã có model, thêm `--model-path /models/Qwen2.5-VL-7B-Instruct` vào lệnh train và dùng cùng đường dẫn cho các lần chạy tiếp.
+
+```bash
+python run.py train --download --benchmark geometry3k --backbone 7b --profile smoke --seed 42
+python -m json.tool runs/geometry3k-7b-matc-smoke-s42/results.json
+```
+
+Khi hoàn tất, `results.json` có hai hàng `accuracy`, trước và sau task, cùng trường `percent`. `smoke` chỉ dùng bốn ảnh để xác nhận nên cổng không thể mở Vision. Nếu các rollout nhận cùng điểm đáp án, có thể không có ticket nào được cập nhật. Dùng `fast` để kiểm tra hiệu quả học.
+
+## 4. Tải và kiểm tra bảy task
+
+Chuỗi chính là **ScienceQA → TextVQA → VizWiz → GQA → Geometry3K → PathVQA → Super-CLEVR**. Bản [công khai của đồng tác giả](https://huggingface.co/zhhxte) có 171.098 dòng train và 31.876 dòng test trước lọc, tổng dung lượng tải khoảng 35,66 GB. Dữ liệu nằm trong `data/icml7/` và được dùng lại giữa các phương pháp.
+
+```bash
+python run.py data --benchmark icml7 --workers 3
+python run.py check --benchmark icml7 --profile main
+python run.py plan --benchmark icml7 --backbone 7b --profile fast --local
+```
+
+- Nếu tải bị ngắt, chạy lại lệnh `data`. Script kiểm tra mã băm từng shard, dùng lại phần đã xong và nối tiếp tệp `.part` khi nguồn cho phép.
+- `check` giải mã ảnh, kiểm tra hash và báo số dòng train bị loại do trùng byte ảnh. `plan --local` tính lịch theo tập học sau khi tách riêng ảnh cho calibration và cổng xác nhận.
+- Muốn lưu dữ liệu trên ổ khác, thêm cùng một `--data-dir /ssd/matc-data` cho `data`, `check`, `plan --local` và `train`. Có thể tải trước trên máy CPU có `curl`, `pyarrow` và `Pillow`.
+- Muốn thử hai task trước, dùng `--benchmark p1` cho GQA → Geometry3K hoặc `--benchmark p2` cho PathVQA → Super-CLEVR. `--benchmark mrcl` là chuỗi bổ sung riêng. Dùng cùng benchmark khi tải và chạy. Cờ `--download` trên `train` sẽ chuẩn bị phần còn thiếu.
+
+## 5. Chạy MATC và hai đối chứng
+
+Lệnh dưới đây chạy **một lượt MATC**. Có thể thêm `--download` nếu muốn gộp luôn bước tải.
+
+```bash
+python run.py train --benchmark icml7 --backbone 7b --method matc --profile fast --seed 42
+```
+
+Để lập bảng so sánh, chạy tiếp hai đối chứng trên cùng GPU, giữ nguyên seed, backbone và profile. Mỗi phương pháp bắt đầu từ cùng model gốc và ghi kết quả vào thư mục riêng.
+
+```bash
+for method in text recal; do
+  python run.py train --benchmark icml7 --backbone 7b --method "$method" --profile fast --seed 42 || break
+done
+```
+
+| Phương pháp | Câu hỏi kiểm chứng |
+|---|---|
+| `text` | Học được bao nhiêu nếu chỉ cập nhật Text? |
+| `recal` | Khi đã học Text, chỉ dùng Gain và Cost để đề cử Vision có đủ không? |
+| `matc` | Thêm đề cử theo độ nhạy của token với ảnh có cải thiện học mới và giữ kiến thức cũ không? |
+
+Nếu cần tiết kiệm thời gian, đổi `--backbone 7b` thành `--backbone 3b` nhất quán cho các lượt so sánh và thay `7b` bằng `3b` trong đường dẫn bên dưới. Mỗi cấu hình mới có thể đặt tên riêng bằng `--output-dir runs/ten-luot`.
+
+## 6. Theo dõi qua SSH và chạy tiếp
+
+Với phiên SSH dài, có thể mở `tmux new -s matc` trước khi chạy train. Trong shell mới, vào thư mục chứa `run.py`, kích hoạt lại môi trường và đặt GPU. Nhấn `Ctrl+B` rồi `D` để tách phiên. Dùng `tmux attach -t matc` để quay lại.
+
+Trong terminal thứ hai, từ thư mục chứa `run.py`, xem log sau khi runner đã nạp model và bắt đầu ghi sự kiện.
+
+```bash
+tail -f runs/icml7-7b-matc-fast-s42/events.jsonl
+```
+
+Theo dõi `effective_tok_s`, `peak_allocated_gib`, `peak_reserved_gib` và số câu bị cắt `truncated`. Khi tiến trình **đã dừng**, giữ lại thư mục chạy, kích hoạt lại môi trường và thêm `--resume` vào đúng lệnh ban đầu.
+
+```bash
+source .venv-v7/bin/activate
+export CUDA_VISIBLE_DEVICES=0
+python run.py train --benchmark icml7 --backbone 7b --method matc --profile fast --seed 42 --resume
+```
+
+Runner lưu tiến độ sau quyết định mở Vision, mỗi 32 bước của chặng sau và khi kết thúc chặng. Nếu ngắt trước khi chọn xong, phần đầu task sẽ chạy lại. Giữ cả `last.pt`, `ticket-*.pt`, `progress.pt` nếu có và `config.json`. Khi chưa có `config.json`, chạy lại lệnh ban đầu không kèm `--resume`.
+
+## 7. Đọc kết quả và in bảng so sánh
+
+`results.json` cập nhật sau mỗi task. Trường `accuracy` của ICML7 hoàn chỉnh có tám hàng và bảy cột. Hàng đầu là điểm ban đầu, bảy hàng sau là điểm sau từng task. Cột theo thứ tự `tasks`. Đoạn sau cũng chạy được khi mới hoàn thành một phương pháp.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+print("Method    AvgAcc      FM   Learn  Forget   ViT mở")
+for method in ("text", "recal", "matc"):
+    path = Path(f"runs/icml7-7b-{method}-fast-s42/results.json")
+    if not path.exists():
+        print(method, "chưa có kết quả")
+        continue
+    r = json.loads(path.read_text())
+    if "percent" not in r:
+        print(method, "đã xong", len(r["reports"]), "/", len(r["tasks"]), "task")
+        continue
+    scores = r["percent"]
+    values = [scores[k] for k in ("AvgAcc", "FM", "Learn", "Forget")]
+    opened = sum(t["winner"] != "text" for t in r["reports"])
+    print(f"{method:8}", " ".join(f"{v:7.2f}" for v in values), f"{opened:5}/{len(r['tasks'])}")
+PY
+```
+
+**AvgAcc** là điểm cuối trung bình. **FM** là chênh lệch giữa điểm cuối và điểm tốt nhất kể từ khi học task, càng gần 0 càng tốt. **Learn** đo mức tăng ngay sau khi học. **Forget** đo mức giảm từ lúc vừa học đến cuối chuỗi trên các task cũ, càng thấp càng tốt. Các chênh lệch được tính theo điểm phần trăm.
+
+Đọc thêm `reports[].winner` và `reports[].opened_parameters`. Nếu MATC luôn chọn `text`, lượt đó chưa cho thấy lợi ích của mở Vision. Nếu thấy nhiều `no_answer_contrast`, kiểm tra tỷ lệ trích được đáp án `extracted` và số câu bị cắt trong log.
+
+## 8. Ước lượng và chạy lịch chính
+
+| Một seed cho MATC | Dự toán chưa tính tải dữ liệu và model |
+|---|---:|
+| ICML7 · 3B · fast | 1,8–7,3 giờ |
+| ICML7 · 7B · fast | 5,4–21,7 giờ |
+| ICML7 · 7B · main | 18–73 ngày |
+
+Đây là [ước lượng theo giả định về tốc độ và độ dài câu trả lời](MATC/README.md), chưa đo trên GPU 96 GB. `fast` giữ 64 bước mỗi task và đánh giá tối đa 128 câu mỗi task. `main` dùng lịch theo số câu học còn lại, ít nhất 64 bước và đánh giá toàn bộ test ở mọi mốc.
+
+Đo một lượt rút ngắn trên đúng GPU định dùng. `--from-run` lấy độ dài và tốc độ trung bình thực từ lượt đo. Geometry3K có thể có phân bố độ dài khác các task còn lại.
+
+```bash
+python run.py train --benchmark geometry3k --backbone 7b --profile main \
+  --steps 10 --eval-limit 32 --history 8 --output-dir runs/meter-7b
+python run.py plan --benchmark icml7 --backbone 7b --profile main --local --from-run runs/meter-7b
+```
+
+Khi đã chọn ngân sách, chạy lịch chính bằng lệnh riêng.
+
+```bash
+python run.py train --benchmark icml7 --backbone 7b --method matc --profile main --seed 42
+```
+
+Đây là giao thức V7 với bước lọc trùng ảnh và [bộ chấm riêng](MATC/scripts/v7/policy.py). Chưa xác minh split và verifier trùng hoàn toàn với thí nghiệm công bố. Chỉ so điểm giữa các lượt chạy cùng giao thức. Một seed cho phép kiểm tra ban đầu. Kết luận nghiên cứu cần nhiều seed ghép cặp.
+
+## Xử lý lỗi thường gặp
+
+| Hiện tượng | Cách xử lý |
+|---|---|
+| `python: can't open file 'run.py'` | Kiểm tra `pwd` rồi vào thư mục con `MATC/` trong repo. |
+| `Missing .../full/...` | Chạy `data` đúng benchmark và `--data-dir`. Bản `--sample` chỉ dùng cùng `--profile smoke`. |
+| `CUDA OOM` | Kiểm tra `nvidia-smi`, dừng tiến trình trùng của chính bạn nếu cần. Giảm `--gen-batch 4 --micro-batch 1` và dùng `--resume` nếu đã có cấu hình. Thay đổi batch có thể đổi chuỗi ngẫu nhiên. |
+| `Existing run` hoặc `Incompatible resume settings` | Để tiếp tục, dùng lại cấu hình, checkpoint gốc và đường dẫn output ban đầu. Để thử cấu hình khác, chọn `--output-dir` mới. |
+| Thiếu dung lượng | Kiểm tra cả ổ chứa cache model và ổ chứa `runs/`. Khi ghi checkpoint cần đủ chỗ cho cả bản cũ và bản mới. |

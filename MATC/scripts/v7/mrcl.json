@@ -1,0 +1,142 @@
+{
+  "MedBookVQA": {
+    "repo": "MaolinLuo/MRCL",
+    "rev": "2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4",
+    "counts": {
+      "test": 589,
+      "train": 1374
+    },
+    "files": [
+      {
+        "path": "MedBookVQA/images.zip",
+        "bytes": 317354192,
+        "sha256": "d2a3fae6945dbd1380a6495b9f8cc8114fe2fedcbb0747de6a3e893ab439448b",
+        "blob": "53f716d81a58fab62dcc53809d0903ae5bbf5f96"
+      },
+      {
+        "path": "MedBookVQA/jsons/test/data.json",
+        "bytes": 525974,
+        "sha256": "0d37f1bb78610eb13cfca793f9239260f4602b694c87cb39febde368c659c617",
+        "blob": "5e1a8e0d64e8221276e7d0bdac0bac87be096af1"
+      },
+      {
+        "path": "MedBookVQA/jsons/train/data.json",
+        "bytes": 1239082,
+        "sha256": "00780f8efa29271ebe39edf2ec709ea95b1702dbb7071a5c4d65f93d63e46f1c",
+        "blob": "9bdd6d6458a32f29c66e3227b2a0ae6593360b59"
+      }
+    ]
+  },
+  "Navigation": {
+    "repo": "MaolinLuo/MRCL",
+    "rev": "2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4",
+    "counts": {
+      "test": 544,
+      "train": 1453
+    },
+    "files": [
+      {
+        "path": "Navigation/images.zip",
+        "bytes": 43740690,
+        "sha256": "07cf03df3d121f5db9bf5de28eb5defc9c7d6739a7655596131d05df5183beb6",
+        "blob": "f7b9724d5f8ed2cd9816d3b081f88e3cbb097dd2"
+      },
+      {
+        "path": "Navigation/jsons/test/data.json",
+        "bytes": 1203832,
+        "sha256": "4def1880cd785233904c28e113ecee6ccf90324d580770d965e1e7de76c79552",
+        "blob": "1c2eefed85124fbed92f1a922e68474d8691ebf4"
+      },
+      {
+        "path": "Navigation/jsons/train/data.json",
+        "bytes": 3161126,
+        "sha256": "0914931a0b48bd2f054a68313a79f2bfda9f631f190f016b9aa03317db9f8196",
+        "blob": "48b134d77986827b1d74c932057a7ab076833d71"
+      }
+    ]
+  },
+  "We-Math2": {
+    "repo": "MaolinLuo/MRCL",
+    "rev": "2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4",
+    "counts": {
+      "test": 3725,
+      "train": 5325
+    },
+    "files": [
+      {
+        "path": "We-Math2/images.zip",
+        "bytes": 480381223,
+        "sha256": "523001468d692d365c21f9971a108564bf781862373f4b6d5d8c3bae1db5f82a",
+        "blob": "dc58d3ccb9c08a633136cea1d5c18a52011e4620"
+      },
+      {
+        "path": "We-Math2/jsons/test/data.json",
+        "bytes": 2861317,
+        "sha256": "1f89c423989acb55589b761adf55b1fe1b9072c387b4eca6b6b47f7a157d2fc9",
+        "blob": "e395d8c1480ab29713d90d1b62d851dea4adb496"
+      },
+      {
+        "path": "We-Math2/jsons/train/data.json",
+        "bytes": 3296334,
+        "sha256": "e801e940fc72f88d9a6b6a6bb29b130f5af9ec534d13f1005bb06aebd92ad79d",
+        "blob": "9e9678144c5472798c59484b89b7f2c88270f411"
+      }
+    ]
+  },
+  "Puzzle": {
+    "repo": "MaolinLuo/MRCL",
+    "rev": "2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4",
+    "counts": {
+      "test": 400,
+      "train": 6000
+    },
+    "files": [
+      {
+        "path": "Puzzle/images.zip",
+        "bytes": 2912817127,
+        "sha256": "f5cb23ed917eee77ae29ae8d417a20c1a293f035d77ccaf4870f79aa2cf3e4a9",
+        "blob": "2a0b59547a33861e5f87f0939114542ad681fb4f"
+      },
+      {
+        "path": "Puzzle/jsons/test/data.json",
+        "bytes": 393282,
+        "sha256": "79a758abf06b84f293adf2fdaf4d49bbc51f8149abbd42be812977ee1ed7d7b3",
+        "blob": "8c202dc7b2444db41e5b07e1145c52efbf657690"
+      },
+      {
+        "path": "Puzzle/jsons/train/data.json",
+        "bytes": 40620015,
+        "sha256": "81f9bd1bed8e1d8fca6c26fbf1181f53b22e1935c09fee07eb19254521d78d40",
+        "blob": "961040328eca769d074aced516696a736bdc8615"
+      }
+    ]
+  },
+  "FinMME": {
+    "repo": "MaolinLuo/MRCL",
+    "rev": "2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4",
+    "counts": {
+      "test": 1000,
+      "train": 8038
+    },
+    "files": [
+      {
+        "path": "FinMME/images.zip",
+        "bytes": 531953865,
+        "sha256": "9517f2792202e13bc1926099498d886ccca9fd62b6cb4dcef4398d93d1404a3b",
+        "blob": "7dc3b9be2e343ccca3894843c99c33502f8a6a97"
+      },
+      {
+        "path": "FinMME/jsons/test/data.json",
+        "bytes": 799061,
+        "sha256": "a8b1180081fd2cb26a7bdab294acd3f05c4f490dd440721fbc9f930bce054c62",
+        "blob": "dbd752ea5a56a2b1c615eb0e2fc73c010c813ce2"
+      },
+      {
+        "path": "FinMME/jsons/train/data.json",
+        "bytes": 6321836,
+        "sha256": "e17662b7690e18293d84f73eff97f3399e4c4a38684bd969e1f89bda05c2e9e7",
+        "blob": "f00bf72e00cb03d4fb9d3dbac85aecc07fe3723a"
+      }
+    ]
+  }
+}

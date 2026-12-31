@@ -1,0 +1,294 @@
+"""Qwen2.5-VL, single on-policy GRPO step per rollout batch."""
+
+import re
+from fractions import Fraction
+from functools import lru_cache
+
+import torch
+from PIL import Image
+from torch.nn.utils.rnn import pad_sequence
+
+from src.matc_visual import (
+    SpatialMeanVisualHook,
+    compute_visual_token_weights,
+    normalize_visual_features,
+)
+
+INSTRUCTION = (
+    "\nReason inside <think>...</think>. Then put the final answer alone in "
+    r"\boxed{...}. Follow the requested answer type inside the box."
+)
+
+
+def boxed(text):
+    start = text.rfind("\\boxed{")
+    if start < 0:
+        return ""
+    start += 7
+    level = 1
+    for k in range(start, len(text)):
+        level += int(text[k] == "{") - int(text[k] == "}")
+        if level == 0:
+            return text[start:k].strip()
+    return ""
+
+
+def clean(s):
+    s = " ".join(s.casefold().strip().strip("$").split())
+    return re.sub(r"^\\(?:text|mathrm|mathbf)\{(.*)\}$", r"\1", s).strip()
+
+
+def number(s):
+    s = re.sub(r"^\\d?frac\{(-?\d+)\}\{(\d+)\}$", r"\1/\2", s)
+    if len(s) < 80 and re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+|\d+/\d+)", s):
+        try:
+            return Fraction(s)
+        except (ZeroDivisionError, ValueError):
+            pass
+    return None
+
+
+def equivalent(x, y, tol=None):
+    if x == y:
+        return bool(x)
+    a, b = number(x), number(y)
+    return a is not None and b is not None and abs(a - b) <= float(tol or 0)
+
+
+def score(text, row):
+    # No eval / expression parser on generated strings.
+    pred = clean(boxed(text))
+    target = clean(row["a"])
+    fmt = bool(
+        pred
+        and re.fullmatch(
+            r"<think>.*?</think>.*?\\boxed\{.*\}.*", text.strip(), re.DOTALL
+        )
+    )
+    acc = 0.0
+    if pred:
+        if row["task"] == "We-Math2":
+            a, b = pred.split(";"), target.split(";")
+            if len(a) == len(b):
+                acc = sum(equivalent(x.strip(), y.strip()) for x, y in zip(a, b)) / len(
+                    b
+                )
+        elif row["task"] == "FinMME" and "," in target:
+            x, y = (
+                {p.strip() for p in v.split(",") if p.strip()} for v in [pred, target]
+            )
+            acc = 1.0 if x == y else 0.5 if x and x < y else 0.0
+        elif row["task"] == "Navigation":
+            acc = float(pred.replace(" ", "") == target.replace(" ", ""))
+        else:
+            acc = float(equivalent(pred, target, row.get("tol")))
+    return acc, float(fmt), float(bool(pred))
+
+
+def advantage(r):
+    return (r - r.mean(1, keepdim=True)) / (r.std(1, keepdim=True) + 1e-6)
+
+
+def objective(lp, ref, adv, weight, total):
+    # At the sole on-policy step the old-policy ratio is exactly one, inside both clips.
+    ratio = (lp - lp.detach()).exp()
+    b = ref - lp
+    return ((-adv[:, None] * ratio + 0.01 * (b.expm1() - b)) * weight).sum() / total
+
+
+def load_image(path, budget):
+    with Image.open(path) as im:
+        im.thumbnail((max(128, int(budget**0.5) * 56),) * 2)
+        return im.convert("RGB")
+
+
+class Policy:
+    def __init__(self, model, processor, a):
+        self.model = model.requires_grad_(False).eval()
+        self.processor = processor
+        self.device = next(model.parameters()).device
+        self.processor.tokenizer.padding_side = "left"
+        self.a = a
+        self.visual = model.model.visual
+        self.ref = None
+        self.tokens = self.completions = 0
+        self.truncated = 0
+        self.model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+        self.pad = processor.tokenizer.pad_token_id
+        eos = model.generation_config.eos_token_id
+        self.eos = torch.tensor(
+            eos if isinstance(eos, list) else [eos], device=self.device
+        )
+
+        self.encode_one = lru_cache(maxsize=32)(self._encode_one)
+
+    def _encode_one(self, path, question):
+        # Reuse CPU patch tensors across all G rollouts, teacher forcing and visual probes.
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": question + INSTRUCTION},
+                ],
+            }
+        ]
+        text = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self.processor(
+            text=[text],
+            images=[load_image(path, self.a.image_tokens)],
+            return_tensors="pt",
+        )
+        if inputs.input_ids.shape[1] > 4096:
+            raise ValueError(
+                f"Prompt longer than 4096 tokens for {path}. Inspect before raising the cap."
+            )
+        return inputs
+
+    def encode(self, rows):
+        records = [self.encode_one(r["image"], r["q"]) for r in rows]
+        # Each source contains a single image. Preserve image order and left-pad text.
+        result = {
+            key: pad_sequence(
+                [r[key][0] for r in records],
+                batch_first=True,
+                padding_value=fill,
+                padding_side="left",
+            )
+            for key, fill in (("input_ids", self.pad), ("attention_mask", 0))
+        }
+        for key in ("pixel_values", "image_grid_thw"):
+            result[key] = torch.cat([r[key] for r in records])
+        return {k: v.to(self.device) for k, v in result.items()}
+
+    @torch.no_grad()
+    def sample(self, rows, temp):
+        self.model.eval()
+        answers = []
+        metrics = []
+        cfg = self.model.config
+        for start in range(0, len(rows), self.a.gen_batch):
+            group = rows[start : start + self.a.gen_batch]
+            inputs = self.encode(group)
+            ids = self.model.generate(
+                **inputs,
+                max_new_tokens=self.a.max_new_tokens,
+                do_sample=True,
+                temperature=temp,
+                top_p=1.0,
+                top_k=0,
+                repetition_penalty=1.0,
+                use_cache=True,
+                pad_token_id=self.pad,
+                logits_to_keep=1,
+                suppress_tokens=[
+                    cfg.image_token_id,
+                    cfg.video_token_id,
+                    cfg.vision_start_token_id,
+                ],
+            )
+            out = ids[:, inputs["input_ids"].shape[1] :]
+            stop = torch.isin(out, self.eos)
+            lengths = torch.where(
+                stop.any(1), stop.int().argmax(1) + 1, out.size(1)
+            ).tolist()
+            self.tokens += sum(lengths)
+            self.completions += len(group)
+            self.truncated += int((~stop.any(1)).sum())
+            answers.extend(x[:n].clone() for x, n in zip(out, lengths))
+            decoded = self.processor.batch_decode(
+                out, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+            metrics.extend(score(t, r) for t, r in zip(decoded, group))
+        return answers, torch.tensor(metrics, dtype=torch.float32, device=self.device)
+
+    def logp(self, model, inputs, y, mask):
+        prompt = {**inputs}
+        for key, more in [("input_ids", y), ("attention_mask", mask)]:
+            prompt[key] = torch.cat([inputs[key], more.long()], 1)
+        logits = (
+            model(**prompt, use_cache=False, logits_to_keep=y.size(1) + 1)
+            .logits[:, :-1]
+            .float()
+        )
+        return logits.gather(-1, y[..., None]).squeeze(-1) - logits.logsumexp(-1)
+
+    def chunks(self, rows, answers):
+        # Right-pad only the local answers. Prompt padding is on the left.
+        for start in range(0, len(rows), self.a.micro_batch):
+            idx = slice(start, start + self.a.micro_batch)
+            local = answers[idx]
+            y = pad_sequence(local, batch_first=True, padding_value=self.pad)
+            lengths = torch.tensor([len(x) for x in local], device=y.device)
+            mask = torch.arange(y.size(1), device=y.device)[None, :] < lengths[:, None]
+            yield idx, self.encode(rows[idx]), y, mask
+
+    def rollout(self, prompts, vis=False):
+        g = self.a.group
+        rows = [r for r in prompts for _ in range(g)]
+        answers, scores = self.sample(rows, 1.0)
+        acc, fmt, _ = scores.view(-1, g, 3).unbind(-1)
+        rewards = 0.9 * acc + 0.1 * fmt
+        adv = advantage(rewards).flatten()
+        changed = acc.amax(1) != acc.amin(1)
+        stats = {
+            "contrast": int(changed.sum()),
+            "format_only": int((~changed & (fmt.amax(1) != fmt.amin(1))).sum()),
+            "reward": float(rewards.mean()),
+        }
+        weights = None
+        total = sum(map(len, answers))
+        if vis:
+            with torch.no_grad():
+                delta = torch.zeros(
+                    len(rows), max(map(len, answers)), device=self.device
+                )
+                valid = torch.zeros_like(delta)
+                for idx, inp, y, mask in self.chunks(rows, answers):
+                    lp = self.logp(self.model, inp, y, mask)
+                    with SpatialMeanVisualHook(self.visual) as hook:
+                        flat = self.logp(self.model, inp, y, mask)
+                    if not hook.invoked_count:
+                        raise RuntimeError("Visual intervention did not run")
+                    delta[idx, : y.size(1)] = (lp - flat).abs()
+                    valid[idx, : y.size(1)] = mask
+                weights = compute_visual_token_weights(delta, valid, group_size=g)
+                stats["zero_visual"] = int(
+                    (weights.reshape(len(prompts), -1).sum(1) == 0).sum()
+                )
+        return (rows, answers, adv, total, weights), stats
+
+    def backward(self, batch, weighted=False):
+        rows, answers, adv, total, weights = batch
+        self.model.train()
+        self.model.zero_grad(set_to_none=True)
+        for idx, inp, y, mask in self.chunks(rows, answers):
+            with torch.no_grad():
+                ref = self.logp(self.ref, inp, y, mask)
+            lp = self.logp(self.model, inp, y, mask)
+            w = weights[idx, : y.size(1)] if weighted else mask
+            objective(lp, ref, adv[idx], w, total).backward()
+
+    def fisher(self, row, answer):
+        self.model.zero_grad(set_to_none=True)
+        self.model.train()
+        y = answer[None, :]
+        self.logp(
+            self.model, self.encode([row]), y, torch.ones_like(y)
+        ).sum().backward()
+
+    def visual_probe(self, row):
+        self.model.zero_grad(set_to_none=True)
+        self.model.train()
+        inputs = self.encode([row])
+        z = self.visual(
+            inputs["pixel_values"].to(self.visual.dtype),
+            grid_thw=inputs["image_grid_thw"],
+        )
+        normalized = normalize_visual_features(z, [], [len(z)])[0]
+        signs = torch.empty_like(normalized).bernoulli_().mul_(2).sub_(1)
+        (normalized * signs).sum().backward()

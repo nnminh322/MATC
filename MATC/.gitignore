@@ -172,3 +172,6 @@ testing.ipynb
 results*/
 checkpoints*/
 plots/
+/data/
+/runs/
+/.venv-v7/

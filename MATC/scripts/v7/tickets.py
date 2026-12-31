@@ -1,0 +1,320 @@
+"""V7 equations 7–14. Dense sensitivities, sparse optimizer and trial snapshots."""
+
+import math
+
+import torch
+
+from src.matc_utils import discover_text_unit_groups, discover_vision_unit_groups
+
+LR = 1e-6
+EPS = 1e-8
+
+
+def first_step(g):
+    return -LR * g / (g.abs() + EPS)
+
+
+def reduce_channel(x, axis):
+    return x if x.ndim == 1 else x.sum(1 - axis)
+
+
+def groups(model):
+    shapes = {k: tuple(p.shape) for k, p in model.named_parameters()}
+    text = [g for g in discover_text_unit_groups(shapes) if g.module_kind == "mlp"]
+    vision = discover_vision_unit_groups(shapes)
+    if not text or not vision:
+        raise ValueError("Backbone lacks supported Qwen2.5-VL MLP structure")
+    return text, vision
+
+
+def capacity(gs):
+    return sum(g.num_channels * g.elems_per_channel for g in gs)
+
+
+def activate(model, names):
+    model.zero_grad(set_to_none=True)
+    model.requires_grad_(False)
+    return {
+        k: p.requires_grad_(True) for k, p in model.named_parameters() if k in names
+    }
+
+
+def parameters(gs):
+    return {s.name for g in gs for s in g.tensors}
+
+
+def grad(p):
+    if p.grad is None:
+        raise RuntimeError("Missing MLP gradient")
+    return p.grad.detach().float()
+
+
+def new_history():
+    return {"pi": {}, "z": {}}
+
+
+def normalize_add(old, raw, count, factor=1.0):
+    mean = sum(x.sum() for x in raw.values()).item() / count
+    if not math.isfinite(mean):
+        raise FloatingPointError("Nonfinite sensitivity")
+    if not mean:
+        return
+    for k, v in raw.items():
+        v.mul_(factor / mean)
+        if k in old:
+            old[k].add_(v.cpu())
+        else:
+            old[k] = v.cpu()
+
+
+def update_history(policy, branches, history, fit, anchor=False):
+    """Compute diagonal policy Fisher per sampled sequence, not squared batch gradients."""
+    text, vision = branches
+    unique = {}
+    for r in fit:
+        unique.setdefault(r["id"], r)
+        if len(unique) >= policy.a.history:
+            break
+    rows = list(unique.values())
+    if policy.a.method != "text":
+        params = activate(policy.model, parameters(vision))
+        z = {
+            g.group_id: torch.zeros(g.num_channels, device=policy.device)
+            for g in vision
+        }
+        for r in rows:
+            for _ in range(2 if policy.a.profile == "main" else 1):
+                policy.visual_probe(r)
+                for g in vision:
+                    for s in g.tensors:
+                        z[g.group_id] += reduce_channel(
+                            grad(params[s.name]).square(), s.axis
+                        )
+        # z currently stores sums per channel. Normalize by the coordinate-weighted mean.
+        total = sum(x.sum() for x in z.values()).item()
+        if not math.isfinite(total):
+            raise FloatingPointError("Nonfinite visual sensitivity")
+        if total:
+            for g in vision:
+                key = g.group_id
+                x = (
+                    z[key]
+                    .mul_(
+                        (0.5 if anchor else 1.0)
+                        * capacity(vision)
+                        / (total * g.elems_per_channel)
+                    )
+                    .cpu()
+                )
+                history["z"][key] = history["z"].get(key, 0) + x
+    if not anchor:
+        active = text if policy.a.method == "text" else text + vision
+        params = activate(policy.model, parameters(active))
+        answers, _ = policy.sample(rows, 1.0)
+        # The reference has been released by now. Keep one FP32 accumulator on device.
+        pi = {k: torch.zeros_like(p, dtype=torch.float32) for k, p in params.items()}
+        for r, y in zip(rows, answers):
+            policy.fisher(r, y)
+            for k, p in params.items():
+                pi[k].addcmul_(p.grad, p.grad)
+        for gs in [text] if policy.a.method == "text" else branches:
+            normalize_add(
+                history["pi"], {k: pi[k] for k in sorted(parameters(gs))}, capacity(gs)
+            )
+    activate(policy.model, set())
+    return len(rows)
+
+
+def rank(gs, scores, cost, budget):
+    """Stable, within-branch positive medians. Round layer quotas, enforcing the total cap."""
+    vals = torch.cat([scores[g.group_id] for g in gs]).cpu()
+    penalties = torch.cat([cost[g.group_id] for g in gs]).cpu()
+    if not torch.isfinite(vals).all() or not torch.isfinite(penalties).all():
+        raise FloatingPointError("Nonfinite ticket statistics")
+    if not (vals > 0).any():
+        return {}, 0.0
+    r = vals / torch.quantile(vals[vals > 0], 0.5)
+    if (penalties > 0).any():
+        r -= penalties / torch.quantile(penalties[penalties > 0], 0.5)
+    mask = {}
+    offset = spent = 0
+    risk = 0.0
+    cap = capacity(gs)
+    for g in gs:
+        c = g.elems_per_channel
+        n = min(round(budget * g.num_channels / cap), max(0, (budget - spent) // c))
+        sl = slice(offset, offset + g.num_channels)
+        order = r[sl].argsort(descending=True, stable=True)
+        selected = order[vals[sl][order] > 0][:n].sort().values
+        if len(selected):
+            mask[g.group_id] = selected.tolist()
+            spent += len(selected) * c
+            risk += float(penalties[sl][selected].sum()) * c
+        offset += g.num_channels
+    return mask, risk
+
+
+def calibrate(policy, gs, rows, history, budget, visual):
+    """Stream B against A. Store A gradients on CPU and mean suggested step on GPU."""
+    a = policy.a
+    both = visual and a.method == "matc"
+    names = ["gain", "vis"] if both else ["gain"]
+    params = activate(policy.model, parameters(gs))
+
+    def zeros():
+        return {
+            g.group_id: torch.zeros(g.num_channels, device=policy.device) for g in gs
+        }
+
+    scores = {n: zeros() for n in names}
+    cost = zeros()
+    first = {n: {} for n in names}
+    step_a = {}
+    R = len(rows) // (2 * a.batch)
+    if not R or len(rows) != 2 * R * a.batch:
+        raise ValueError("Calibration must contain two equal halves of whole batches")
+    stats = []
+    for j in range(2 * R):
+        batch, s = policy.rollout(rows[j * a.batch : (j + 1) * a.batch], both)
+        stats.append(s)
+        for name in names:
+            policy.backward(batch, weighted=name == "vis")
+            for g in gs:
+                key = g.group_id
+                c = g.elems_per_channel
+                for spec in g.tensors:
+                    k, axis = spec.name, spec.axis
+                    v = grad(params[k])
+                    if name == "gain":
+                        u = first_step(v)
+                        if j < R:
+                            if j == 0:
+                                step_a[k] = u / R
+                            else:
+                                step_a[k].add_(u, alpha=1 / R)
+                        else:
+                            # <g_A^q,u_B> for both scoring rules, always with the raw step.
+                            for q in names:
+                                term = reduce_channel(
+                                    first[q][k].to(v.device) * u, axis
+                                )
+                                scores[q][key].sub_(term, alpha=1 / (2 * R * c))
+                        if k in history["pi"] or key in history["z"]:
+                            u2 = u.square()
+                            if k in history["pi"]:
+                                term = reduce_channel(
+                                    u2 * history["pi"][k].to(v.device), axis
+                                )
+                                cost[key].add_(term, alpha=1 / (4 * R * c))
+                            if key in history["z"]:
+                                term = reduce_channel(u2, axis) * history["z"][key].to(
+                                    v.device
+                                )
+                                cost[key].add_(term, alpha=1 / (4 * R * c))
+                    if j < R:
+                        if j == 0:
+                            first[name][k] = v.cpu() / R
+                        else:
+                            first[name][k].add_(v.cpu(), alpha=1 / R)
+                    else:
+                        term = reduce_channel(v * step_a[k], axis)
+                        scores[name][key].sub_(term, alpha=1 / (2 * R * c))
+    activate(policy.model, set())
+    info = {"batches": stats, "eligible": capacity(gs), "budget": budget}
+    options = {}
+    if not any(item["contrast"] for item in stats):
+        info["skip"] = "no_answer_contrast"
+    else:
+        for n in names:
+            mask, risk = rank(gs, scores[n], cost, budget)
+            if mask and all(m != mask for m, _ in options.values()):
+                options[n] = (mask, risk)
+        if not options:
+            info["skip"] = "no_positive_score"
+    info["nominated"] = {
+        k: sum(len(m.get(g.group_id, [])) * g.elems_per_channel for g in gs)
+        for k, (m, _) in options.items()
+    }
+    return options, info
+
+
+class SparseAdam:
+    """Only selected rows/columns have FP32 master weights, Adam moments or write access."""
+
+    def __init__(self, model, gs, mask, previous=None):
+        self.model = model
+        self.entries = []
+        params = activate(model, parameters([g for g in gs if g.group_id in mask]))
+        masters = {}
+        for g in gs:
+            if g.group_id not in mask:
+                continue
+            for s in g.tensors:
+                p = params[s.name]
+                idx = torch.tensor(mask[g.group_id], device=p.device)
+                init = (
+                    p.detach().index_select(s.axis, idx).float()
+                    if previous is None or s.name not in previous
+                    else previous[s.name].to(p.device, copy=True)
+                )
+                master = torch.nn.Parameter(init)
+                masters[s.name] = master
+                self.entries.append((s, p, idx, master))
+        self.opt = (
+            torch.optim.AdamW(
+                list(masters.values()), lr=LR, eps=EPS, weight_decay=0.0, foreach=False
+            )
+            if masters
+            else None
+        )
+
+    @torch.no_grad()
+    def step(self):
+        for s, p, idx, m in self.entries:
+            m.grad = p.grad.index_select(s.axis, idx).float()
+        self.model.zero_grad(set_to_none=True)
+        if not self.opt:
+            return
+        norm = torch.nn.utils.clip_grad_norm_(
+            self.opt.param_groups[0]["params"], float("inf"), error_if_nonfinite=True
+        )
+        self.opt.step()
+        self.opt.zero_grad(set_to_none=True)
+        self.apply()
+        return float(norm)
+
+    @torch.no_grad()
+    def apply(self):
+        for s, p, idx, m in self.entries:
+            p.index_copy_(s.axis, idx, m.to(p.dtype))
+
+    def master(self):
+        return {s.name: m.detach().cpu().clone() for s, p, idx, m in self.entries}
+
+
+def decide(base, results, risks):
+    """Equation 14 in log space, one observation per independent image cluster."""
+    report = {}
+    for name, acc in results.items():
+        d = torch.as_tensor(acc, dtype=torch.float64) - torch.as_tensor(
+            base, dtype=torch.float64
+        )
+        if d.ndim != 1 or not d.numel() or (d.abs() > 1).any():
+            raise ValueError("Invalid paired gate scores")
+        bets = d.new_tensor([0.25, 0.5, 0.75, 1.0])
+        log_e = float(
+            torch.logsumexp(torch.log1p(d[:, None] * bets).sum(0), 0) - math.log(4)
+        )
+        mean = float(d.mean())
+        report[name] = {
+            "mean": mean,
+            "log_e": log_e,
+            "risk": risks[name],
+            "passed": log_e >= math.log(len(results) / 0.05) and mean > 0.005,
+        }
+    passed = [n for n in results if report[n]["passed"]]
+    if not passed:
+        return "text", report
+    top = max(report[n]["mean"] for n in passed)
+    close = [n for n in passed if report[n]["mean"] >= top - 0.005]
+    return min(close, key=lambda n: (risks[n], -report[n]["mean"])), report

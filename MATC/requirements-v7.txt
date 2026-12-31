@@ -1,0 +1,8 @@
+# Install matching CUDA torch and torchvision wheels first (README).
+torch==2.10.0
+torchvision==0.25.0
+transformers==4.57.3
+huggingface-hub==0.36.0
+accelerate>=1.8,<2
+pyarrow>=19,<24
+Pillow>=11,<13
