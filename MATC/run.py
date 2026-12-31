@@ -116,6 +116,16 @@ def arguments(argv=None):
             s.add_argument("--" + flag, type=integer)
         s.add_argument("--engine", choices=["hf", "vllm"], default="hf")
         s.add_argument(
+            "--fast-rollout",
+            action="store_true",
+            help="Queue up to 256 prompts for vLLM and default to 128 concurrent sequences",
+        )
+        s.add_argument(
+            "--batch-sampling",
+            action="store_true",
+            help="Batch RNG draws in unpaired fit rollouts only. Requires --fast-rollout",
+        )
+        s.add_argument(
             "--fast-fit",
             action="store_true",
             help="Share prompt prefill and slice text weight gradients for sparse Qwen3-VL fit steps",
@@ -198,6 +208,10 @@ def arguments(argv=None):
         a.rtx96 = True
         if a.diagnostics or a.diag_images or a.method == "dense":
             p.error("Short MRCL requires a sparse method without extra probes")
+    if a.batch_sampling and not a.fast_rollout:
+        p.error("--batch-sampling requires --fast-rollout")
+    if a.fast_rollout and not a.rtx96:
+        p.error("--fast-rollout requires --rtx96 or --short-mrcl")
     if a.fast_fit and (not a.rtx96 or a.method == "dense"):
         p.error("--fast-fit requires sparse --rtx96 or --short-mrcl")
     if a.rtx96 and (not full or a.engine != "vllm" or a.steps or a.epochs is not None):
@@ -212,7 +226,7 @@ def arguments(argv=None):
         a.eval_repetition_penalty = 1.05 if full else 1.0
     if a.rtx96:
         a.kv_gib = a.kv_gib or 18
-        a.gen_batch = a.gen_batch or 96
+        a.gen_batch = a.gen_batch or (128 if a.fast_rollout else 96)
         a.micro_batch = a.micro_batch or 8
         a.micro_tokens = a.micro_tokens or 8192
     if a.micro_tokens:
@@ -295,6 +309,10 @@ def arguments(argv=None):
                 suffix += f"-{a.short_steps}"
         if a.fast_fit:
             suffix += "-fast-fit"
+        if a.fast_rollout:
+            suffix += "-fast-rollout"
+        if a.batch_sampling:
+            suffix += "-batched"
         if a.diagnostics:
             suffix += "-diag"
         a.output_dir = (
@@ -392,6 +410,8 @@ def plan(a):
         cfg.setdefault("rtx96", False)
         cfg.setdefault("short_mrcl", False)
         cfg.setdefault("fast_fit", False)
+        cfg.setdefault("fast_rollout", False)
+        cfg.setdefault("batch_sampling", False)
         cfg.setdefault("short_steps", None)
         mismatches = [
             k
@@ -413,6 +433,8 @@ def plan(a):
                 "rtx96",
                 "short_mrcl",
                 "fast_fit",
+                "fast_rollout",
+                "batch_sampling",
                 "short_steps",
             )
             if cfg[k] != getattr(a, k)

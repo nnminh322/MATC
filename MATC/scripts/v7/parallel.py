@@ -53,6 +53,19 @@ def sum_counts(p, before):
     ]
 
 
+def learn_batch(p, prompts, *, batched):
+    # Only warmup and retained fit may use a batch RNG. Calibration and
+    # matched candidate trials always retain independent request seeds.
+    if not batched:
+        return fit_batch(p, prompts)
+    previous = getattr(p, "batch_rng", False)
+    p.batch_rng = True
+    try:
+        return fit_batch(p, prompts)
+    finally:
+        p.batch_rng = previous
+
+
 def fit_batch(p, prompts, vis=False):
     if world() == 1:
         return p.rollout(prompts, True) if vis else p.rollout(prompts)

@@ -109,7 +109,8 @@ def test_auto_budget_and_fallback():
         arguments(["speed", "--engine", "vllm", "--short-mrcl", "--short-steps", "333"])
 
 
-def test_audit_same_batch(monkeypatch, tmp_path):
+@pytest.mark.parametrize("turbo", [False, True])
+def test_audit_same_batch(monkeypatch, tmp_path, turbo):
     import json
     import time
 
@@ -119,6 +120,7 @@ def test_audit_same_batch(monkeypatch, tmp_path):
     p = tiny(True)
     p.a.speed_tasks = ["Puzzle", "MedBookVQA", "We-Math2", "Navigation", "FinMME"]
     p.a.short_mrcl = p.a.fast_fit = True
+    p.a.batch_sampling = p.a.fast_rollout = turbo
     p.a.micro_tokens = 8192
     p.a.batch = 2
     p.a.timed_steps = 1
@@ -139,3 +141,9 @@ def test_audit_same_batch(monkeypatch, tmp_path):
     report = json.loads(p.a.budget_file.read_text())
     assert report["grad_check"] and len(report["pairs"]) == 5
     assert p.completions == 40
+    if turbo:
+        assert all(
+            r["seeded_tokens"] == r["batched_tokens"] == 10
+            for r in report["pairs"].values()
+        )
+        assert not p.batch_rng

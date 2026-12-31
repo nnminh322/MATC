@@ -1,6 +1,7 @@
 """Qwen2.5-VL, single on-policy GRPO step per rollout batch."""
 
 import re
+import time
 from fractions import Fraction
 from functools import lru_cache
 
@@ -277,7 +278,9 @@ class Policy:
         return base
 
     def _continuous_sample(self, rows, temp):
+        self.rollout_profile = {}
         seqs = self.engine.generate(self, rows, temp)
+        generated = time.perf_counter()
         eos = set(self.eos.tolist())
         lengths = list(map(len, seqs))
         stopped = [y[-1] in eos for y in seqs]
@@ -287,7 +290,15 @@ class Policy:
         decoded = self.processor.batch_decode(
             seqs, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
+        decoded_at = time.perf_counter()
         metrics = self._scores(decoded, rows, lengths, stopped)
+        self.rollout_profile.update(
+            detokenize_s=round(decoded_at - generated, 4),
+            score_s=round(time.perf_counter() - decoded_at, 4),
+            local_tokens=sum(lengths),
+            longest=max(lengths),
+            truncated=len(rows) - sum(stopped),
+        )
         flat = torch.tensor([t for seq in seqs for t in seq], device=self.device)
         answers = list(flat.split(lengths))
         return answers, torch.tensor(metrics, dtype=torch.float32, device=self.device)

@@ -7,7 +7,11 @@ export HF_HOME=${HF_HOME:-"$root/hf_cache"}
 export DATA_DIR=${DATA_DIR:-"$root/data"}
 preset=mrcl-15h-2gpu
 runner=(bash scripts/mrcl_full.sh --engine vllm --short-mrcl)
-if [[ ${1:-} == auto ]]; then
+if [[ ${1:-} == turbo ]]; then
+    preset=mrcl-15h-turbo-2gpu
+    runner=(bash scripts/mrcl_auto.sh turbo)
+    shift
+elif [[ ${1:-} == auto ]]; then
     preset=mrcl-15h-auto-2gpu
     runner=(bash scripts/mrcl_auto.sh)
     shift
@@ -19,7 +23,7 @@ unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF
 if [[ -x "$root/.venv-vllm/bin/python" ]]; then
     export PATH="$root/.venv-vllm/bin:$PATH"
 fi
-if (( $# != 0 )); then echo "Usage: bash scripts/mrcl_15h.sh [auto]" >&2; exit 2; fi
+if (( $# != 0 )); then echo "Usage: bash scripts/mrcl_15h.sh [auto|turbo]" >&2; exit 2; fi
 command -v timeout >/dev/null || { echo "GNU timeout is required" >&2; exit 2; }
 command -v flock >/dev/null || { echo "flock is required" >&2; exit 2; }
 mkdir -p "$OUT"

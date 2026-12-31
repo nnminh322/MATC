@@ -5,7 +5,41 @@
 
 Mục tiêu là **một hàng MATC seed 42 với ngân sách học rút gọn**. Nếu hoàn tất, hàng cuối có đủ 5 điểm test, MFT, MFN và MTA. Trần 15 giờ giới hạn thời gian chạy. Kết quả có thể chưa đủ khi hết giờ. Không có điểm cuối giả định cho task chưa hoàn thành.
 
-### Đo tốc độ rồi chọn số bước trong 15 giờ
+### Tối ưu cả rollout và backward với `turbo`
+
+Trong tmux trên server Linux đã có dữ liệu và vLLM, chạy một lệnh sau khi cập nhật code.
+
+```bash
+cd /root/vlegalbenchV2/draft/matc-v7/MATC
+git pull --ff-only origin main
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh turbo
+```
+
+Đây là run mới. Nếu đang chạy `auto` hoặc lịch cố định, tiếp tục bằng lệnh ban đầu. Mỗi chế độ có thư mục và đồng hồ riêng. Chỉ chạy một chế độ trên cụm hai GPU. Đừng cộng các lần chạy độc lập thành một lần đo 15 giờ.
+
+`turbo` dùng cùng cách kiểm tra gradient và dự trù thời gian của `auto` bên dưới. Phép đo, khởi động lại và huấn luyện nằm trong cùng giới hạn 15 giờ. Lịch được chốt trước khi học. Mục tiêu 504 hoặc 602 bước chỉ đạt được nếu tốc độ đo trên cả năm task cho phép.
+
+- `--fast-rollout` đặt tối đa 128 chuỗi đang chạy trên mỗi GPU, vừa với 16 prompt × 8 câu của một bước fit. Hàng đợi cho gate và test nhận đến 256 prompt một lượt để tránh phải đợi câu cuối của từng cụm 96 prompt. Bộ đệm ảnh GPU chứa tối đa 128 ảnh, phần chờ nằm trong RAM máy chủ. KV giữ BF16, 18 GiB/GPU. Các chuỗi dài có thể khiến vLLM tạm dừng và tính lại một phần. Không có số đo xác nhận 128 luôn nhanh hơn 96. Nếu gặp OOM, script dừng.
+- `--batch-sampling` sử dụng một seed CUDA theo bước và rank, lấy mẫu đồng thời trên các chuỗi của bước học độc lập. [Bộ lấy mẫu của vLLM 0.17.1](https://github.com/vllm-project/vllm/blob/v0.17.1/vllm/v1/sample/ops/topk_topp_sampler.py) dùng vòng lặp khi từng request có generator riêng. Các lần thử ứng viên, gate, calibration và history vẫn dùng seed riêng từng câu. Giữ nguyên phân phối, nhiệt độ, EOS, giới hạn 2.048 token, G=8, 32 prompt, KL, reward và policy hiện tại. Cùng seed có thể sinh chuỗi khác khi đổi cách lấy mẫu hoặc thứ tự lập lịch.
+- Trên mỗi tập fit, script đo hai cách lấy mẫu với cùng prompt và trọng số ở mức đồng thời 128. Chỉ chọn lấy mẫu theo batch nếu vừa giảm thời gian vừa tăng tổng token/giây theo trọng số lịch. Nếu không đạt, giữ seed riêng từng câu. Phép thử backward dùng chính xác cùng câu cho hai cách tính gradient. Cả hai phép thử dùng ticket mô phỏng, không dùng điểm test. Chỉ có một bước đo sau khởi động cho mỗi task nên sai số có thể lớn.
+
+Theo dõi từ cửa sổ khác.
+
+```bash
+R=/data/matc/runs/mrcl-15h-turbo-2gpu
+tail -n 10 "$R/console.log"
+cat "$R/budget.json"         # sau khi đo đủ 5 task
+cat "$R/matc-s42/live.md"   # khi train
+cat "$R/table-s42.md"       # khi hoàn tất
+```
+
+Trong `budget.json`, xem `short_steps` và `target_margin_minutes`. Số dương là số phút dự kiến còn dư cho từng mốc, số âm là số phút dự kiến thiếu. `seeded_s` và `batched_s` đo toàn bộ rollout và chấm reward, bao gồm chờ GPU còn lại. `seeded_profile` và `batched_profile` cung cấp chi tiết rank 0. Xem cả hai rank trong `console.log`. `worker_s` đã bao gồm đồng bộ trọng số và cache (`sync_cache_s`) cùng thời gian chạy vLLM (`vllm_s`). Các mục còn lại gồm chuẩn bị ảnh và prompt (`visual_prepare_s`), giải mã văn bản (`detokenize_s`) và chấm reward (`score_s`).
+
+Nếu còn 14 giờ 30 phút sau khi đo, chừa 5,5 giờ cho các phần ngoài fit và dự phòng 15% cho fit, ngưỡng gần đúng cho **tổng thời gian mỗi bước** là 51,8 giây với 504 bước và 43,9 giây với 602 bước. Giả định cả năm task có cùng tốc độ, kể cả 40 bước thử thêm. Nếu các bước thử dùng seed riêng chậm hơn, script trừ thêm chi phí này. Đây là ngưỡng cần đạt, chưa có benchmark GPU cho bản tối ưu.
+
+**Đối chiếu CPO.** 504 bước tương đương 129.024 câu học chính, 602 bước tương đương 154.112 câu. Cả hai đều thấp hơn ngân sách 2.700 bước của CPO 4B. Cần ghi rõ ngân sách khi báo cáo. Để kiểm tra đóng góp của MATC, chạy baseline cùng số bước, giữ cùng `--fast-rollout` và chỉ thêm `--batch-sampling`, `--fast-fit` nếu các trường tương ứng trong `budget.json` là true. So sánh cả MFT và MFN cùng MTA để phân biệt khả năng học với giữ kiến thức cũ.
+
+### Chế độ auto với tối đa 96 chuỗi đồng thời
 
 Chạy lệnh sau trong tmux nếu server đã có vLLM và dữ liệu. Đồng hồ tính cả lần đo. Nếu chạy lại, script dùng lịch đã lưu và thời hạn ban đầu.
 

@@ -234,7 +234,7 @@ class Run:
             )
         self.matrix.append(vals)
 
-    def learn(self, opt, fit, start, end, seed, info=None):
+    def learn(self, opt, fit, start, end, seed, info=None, *, paired=False):
         if opt.opt is None:
             return
         a = self.a
@@ -248,7 +248,13 @@ class Run:
                 meter.stats()
                 meter.phase = "rollout"
             started = time.monotonic()
-            batch, stat = dp.fit_batch(self.policy, prompts)
+            batch, stat = dp.learn_batch(
+                self.policy,
+                prompts,
+                batched=getattr(a, "batch_sampling", False) and not paired,
+            )
+            if getattr(a, "fast_rollout", False):
+                stat["rollout_profile"] = self.policy.rollout_profile
             if meter:
                 meter.phase = "update"
             generated = time.monotonic()
@@ -354,7 +360,7 @@ class Run:
             for key, mask in masks.items():
                 star.apply()
                 candidate = SparseAdam(p.model, self.gs, mask, prior, lr=a.lr)
-                self.learn(candidate, fit, warm, step, seed)
+                self.learn(candidate, fit, warm, step, seed, paired=True)
                 trials[key] = candidate
             answers = {}
             for key, candidate in trials.items():
@@ -579,6 +585,8 @@ def configure(a, device, revision):
         old.setdefault("rtx96", False)
         old.setdefault("short_mrcl", False)
         old.setdefault("fast_fit", False)
+        old.setdefault("fast_rollout", False)
+        old.setdefault("batch_sampling", False)
         old.setdefault("eval_repetition_penalty", 1.0)
         old.setdefault("bucket", False)
         old.setdefault("eager", False)

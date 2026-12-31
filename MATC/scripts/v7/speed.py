@@ -129,17 +129,38 @@ def choose_budget(pairs, remaining):
     fast = bool(ok and cost("fast_s") < cost("standard_s"))
     key = "fast_s" if fast else "standard_s"
     # Reserve 5.5 hours beyond the probe, plus 15% for fit length drift.
-    available = (remaining - 5.5 * 3600) / 1.15 - 8 * sum(
-        p[key] for p in pairs.values()
-    )
-    unit = int(available // cost(key))
+    batched = all("seeded_s" in p for p in pairs.values())
+    if batched:
+        # Different random streams can produce different lengths. Require
+        # both lower wall time and higher aggregate throughput.
+        batched = cost("batched_s") < cost("seeded_s") and (
+            cost("batched_tokens") * cost("seeded_s")
+            > cost("seeded_tokens") * cost("batched_s")
+        )
+    per_unit = cost(key)
+    trials = 8 * sum(p[key] for p in pairs.values())
+    for name, p in pairs.items():
+        delta = max(0.0, p.get("seeded_s", 0.0) - p.get("batched_s", 0.0))
+        if batched:
+            # Up to 3 x 4 paired steps (4 are included in retained steps).
+            trials += 12 * delta
+        else:
+            per_unit += (2 if name == "MedBookVQA" else 3) * delta
+            trials += 8 * delta
+    available = (remaining - 5.5 * 3600) / 1.15 - trials
+    unit = int(available // per_unit)
     return {
         "fast_fit": fast,
         "grad_check": ok,
         "remaining_s": int(remaining),
         "short_steps": 14 * max(16, unit),
         "below_224": unit < 16,
-        "weighted_fit_s": round(cost(key) / 14, 2),
+        "weighted_fit_s": round(per_unit / 14, 2),
+        "batch_sampling": batched,
+        "target_margin_minutes": {
+            str(n): round((available - per_unit * (n // 14)) * 1.15 / 60, 1)
+            for n in [504, 602]
+        },
         "pairs": pairs,
     }
 
@@ -175,9 +196,30 @@ def benchmark(p, tr, schedule):
             if meter:
                 meter.stats()
                 meter.phase = "rollout"
+            sampling_audit = a.batch_sampling and i == 1
+            if sampling_audit:
+                counters = p.tokens, p.completions, p.truncated
+                original_start = stamp()
+                old_batch, _ = dp.fit_batch(p, prompts)
+                seeded_s = stamp() - original_start
+                seeded_tokens = p.tokens - before
+                seeded_profile = p.rollout_profile
+                del old_batch
+                p.tokens, p.completions, p.truncated = counters
+                torch.manual_seed(a.seed + i + dp.rank() * 10000000)
             start = stamp()
-            batch, _ = dp.fit_batch(p, prompts)
+            batch, _ = dp.learn_batch(p, prompts, batched=a.batch_sampling)
             generated = stamp()
+            sampling_stats = {}
+            if sampling_audit:
+                sampling_stats = {
+                    "seeded_s": round(seeded_s, 4),
+                    "batched_s": round(generated - start, 4),
+                    "seeded_tokens": seeded_tokens,
+                    "seeded_profile": seeded_profile,
+                    "batched_profile": p.rollout_profile,
+                    "batched_tokens": p.tokens - before,
+                }
             if meter:
                 meter.phase = "update"
             # Only run the extra standard pass once per task. Same rollout,
@@ -203,6 +245,7 @@ def benchmark(p, tr, schedule):
                     "standard_s": round(elapsed - (backward - update) + standard, 3),
                     "fast_s": round(elapsed, 3),
                     "gradients": check,
+                    **sampling_stats,
                 }
                 if not dp.rank():
                     print(
@@ -226,6 +269,8 @@ def benchmark(p, tr, schedule):
                 "engine": a.engine,
                 "world_size": dp.world(),
                 "rollout_reward_s": round(generated - start, 2),
+                **sampling_stats,
+                **({"rollout_profile": p.rollout_profile} if a.fast_rollout else {}),
                 "backward_ref_s": round(backward - update, 2),
                 "optimizer_s": round(stop - adam, 2),
                 "total_s": round(elapsed, 2),

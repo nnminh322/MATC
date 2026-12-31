@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from importlib.metadata import version
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -172,11 +173,25 @@ class Rollouts:
         eos = p.eos.tolist()
         forbidden = [cfg.image_token_id, cfg.video_token_id, cfg.vision_start_token_id]
         result = []
+        fast = getattr(p.a, "fast_rollout", False)
+        batch_rng = fast and getattr(p, "batch_rng", False) and temp == 0.8
+        timing = {
+            "visual_prepare_s": 0.0,
+            "worker_s": 0.0,
+            "sync_cache_s": 0.0,
+            "vllm_s": 0.0,
+        }
         # manual_seed in learn/calibrate/gate controls requests, also after resume.
         seed = int(torch.randint(2**60, (), dtype=torch.int64))
-        for index, block in enumerate(
-            requests(rows, temp, getattr(self, "block_size", 32))
-        ):
+        size = getattr(self, "block_size", 32)
+        blocks = list(requests(rows, temp, size))
+        # Queue multiple IPC buffers together for gate/test/history. One blocking
+        # generate per 256 prompts instead of waiting for the longest sample
+        # at every buffer boundary. Do not enlarge the on-device image buffer.
+        pending = 0
+        refresh = True
+        for index, block in enumerate(blocks):
+            started = time.perf_counter()
             records = []
             offset = 0
             for pos in range(0, len(block), 4):
@@ -198,19 +213,34 @@ class Rollouts:
             if offset != sum(ids.count(cfg.image_token_id) for ids, *_ in records):
                 raise RuntimeError("Mismatched visual features")
             torch.cuda.synchronize()
-            data = self.call(
-                (
-                    records,
-                    offset,
-                    cfg.image_token_id,
-                    forbidden,
-                    eos,
-                    temp,
-                    p.a.max_new_tokens,
-                    p.penalty(temp),
-                    index == 0,
-                )
+            prepared = time.perf_counter()
+            timing["visual_prepare_s"] += prepared - started
+            request = (
+                records,
+                offset,
+                cfg.image_token_id,
+                forbidden,
+                eos,
+                temp,
+                p.a.max_new_tokens,
+                p.penalty(temp),
+                refresh,
             )
+            if fast:
+                pending += len(block)
+                more = (
+                    index + 1 < len(blocks) and pending + len(blocks[index + 1]) <= 256
+                )
+                data, stats = self.call((*request, batch_rng, more))
+                for k, v in stats.items():
+                    timing[k] += v
+                if not more:
+                    pending = 0
+                    refresh = False
+            else:
+                data = self.call(request)
+                refresh = False
+            timing["worker_s"] += time.perf_counter() - prepared
             for tokens in data:
                 if (
                     not tokens
@@ -222,6 +252,9 @@ class Rollouts:
             result.extend(data)
         if len(result) != len(rows):
             raise RuntimeError("vLLM failed to return the full group")
+        if fast:
+            p.rollout_profile = {k: round(v, 4) for k, v in timing.items()}
+            p.rollout_profile["batched_rng"] = batch_rng
         return result
 
 
@@ -238,7 +271,10 @@ def sync(model, params):
         )
 
 
-def decode(llm, params, buf, request, sampling):
+def decode(
+    llm, params, buf, request, sampling, *, batch_rng=False, staged=(), timing=None
+):
+    begin = time.perf_counter()
     records, end, token, forbidden, eos, temp, cap, penalty, refresh = request
     # The parent is blocked for this entire generate() call. A new call (including
     # a different trial or a restore) always reloads weights and invalidates caches.
@@ -247,43 +283,59 @@ def decode(llm, params, buf, request, sampling):
         if not llm.reset_prefix_cache():
             raise RuntimeError("Failed to flush KV after synchronizing policy")
         llm.llm_engine.reset_encoder_cache()
+    if timing is not None:
+        torch.cuda.synchronize()
+        timing["sync_cache_s"] = time.perf_counter() - begin
     # vLLM's offline multimodal input parser expects CPU feature tensors.
-    features = buf[:end].cpu()
+    last_features = buf[:end].cpu()
     prompts, settings = [], []
-    start = 0
-    for ids, grid, n, seed in records:
-        count = grid[0] * grid[1] * grid[2] // 4
-        prompts.append(
-            {
-                "prompt_token_ids": image_placeholder(ids, token, count),
-                "multi_modal_data": {
-                    "image": {
-                        "image_embeds": features[start : start + count],
-                        "image_grid_thw": torch.tensor([grid], dtype=torch.long),
-                    }
-                },
-            }
-        )
-        start += count
-        settings.append(
-            sampling(
-                n=n,
-                temperature=temp,
-                top_p=1.0,
-                top_k=-1,
-                repetition_penalty=penalty,
-                seed=seed,
-                max_tokens=cap,
-                stop_token_ids=eos,
-                detokenize=False,
-                logit_bias={k: -float("inf") for k in forbidden},
+    all_records = []
+    for group, features in [*staged, (records, last_features)]:
+        all_records.extend(group)
+        start = 0
+        for ids, grid, n, seed in group:
+            count = grid[0] * grid[1] * grid[2] // 4
+            prompts.append(
+                {
+                    "prompt_token_ids": image_placeholder(ids, token, count),
+                    "multi_modal_data": {
+                        "image": {
+                            "image_embeds": features[start : start + count],
+                            "image_grid_thw": torch.tensor([grid], dtype=torch.long),
+                        }
+                    },
+                }
             )
-        )
-    if start != end:
-        raise RuntimeError("Image grid sizes do not match DeepStack")
+            start += count
+            settings.append(
+                sampling(
+                    n=n,
+                    temperature=temp,
+                    top_p=1.0,
+                    top_k=-1,
+                    repetition_penalty=penalty,
+                    seed=None if batch_rng else seed,
+                    max_tokens=cap,
+                    stop_token_ids=eos,
+                    detokenize=False,
+                    logit_bias={k: -float("inf") for k in forbidden},
+                )
+            )
+        if start != len(features):
+            raise RuntimeError("Image grid sizes do not match DeepStack")
+    if batch_rng:
+        # One worker and one GPU. vLLM's unseeded-request sampler draws an
+        # independent exponential for each (sequence, vocab item) in one op.
+        # Reset only this worker's CUDA stream of random numbers per submission.
+        if temp != 0.8:
+            raise ValueError("Batch sampling is for unpaired fit only")
+        torch.cuda.manual_seed(all_records[0][3])
+    started = time.perf_counter()
     outputs = llm.generate(prompts, sampling_params=settings, use_tqdm=False)
+    if timing is not None:
+        timing["vllm_s"] = time.perf_counter() - started
     answers = []
-    for (ids, _, n, _), output in zip(records, outputs, strict=True):
+    for (ids, _, n, _), output in zip(all_records, outputs, strict=True):
         if list(output.prompt_token_ids) != ids:
             raise RuntimeError("vLLM and training prompt tokens differ")
         ordered = sorted(output.outputs, key=lambda x: x.index)
@@ -291,6 +343,29 @@ def decode(llm, params, buf, request, sampling):
             raise RuntimeError("Incomplete rollout group")
         answers.extend(list(o.token_ids) for o in ordered)
     return answers
+
+
+def process_request(llm, params, buf, request, sampling, staged):
+    if len(request) == 9:
+        return decode(llm, params, buf, request, sampling)
+    *item, batched, more = request
+    timing = {}
+    if more:
+        # IPC buffer is reused by the trainer as soon as the reply is sent.
+        staged.append((item[0], buf[: item[1]].to("cpu", copy=True)))
+        return [], timing
+    answers = decode(
+        llm,
+        params,
+        buf,
+        item,
+        sampling,
+        batch_rng=batched,
+        staged=staged,
+        timing=timing,
+    )
+    staged.clear()
+    return answers, timing
 
 
 def worker(conn):
@@ -303,13 +378,16 @@ def worker(conn):
     buf = rebuild_cuda_tensor(*buffer)
     try:
         conn.send(True)
+        staged = []
         while True:
             try:
                 request = conn.recv()
             except EOFError:
                 break
             with torch.inference_mode():
-                replies = decode(llm, params, buf, request, SamplingParams)
+                replies = process_request(
+                    llm, params, buf, request, SamplingParams, staged
+                )
                 torch.cuda.synchronize()
             conn.send(replies)
     finally:

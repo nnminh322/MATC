@@ -51,6 +51,8 @@ KEYS = (
     "rtx96",
     "short_mrcl",
     "fast_fit",
+    "fast_rollout",
+    "batch_sampling",
     "short_steps",
 )
 METRICS = ["MFT", "MFN", "MTA", "Learn", "Forget", "FM"]
@@ -89,6 +91,8 @@ def compare(paths, out=None):
             "rtx96": False,
             "short_mrcl": False,
             "fast_fit": False,
+            "fast_rollout": False,
+            "batch_sampling": False,
             "bucket": False,
             "eager": False,
             "world_size": 1,
