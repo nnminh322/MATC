@@ -2,11 +2,13 @@
 
 import copy
 import json
+import os
 import time
 from statistics import mean
 
 import torch
 
+from . import fast_fit
 from . import parallel as dp
 from .tickets import SparseAdam, capacity, groups
 
@@ -81,8 +83,79 @@ def projected(seconds, steps):
     return sum(steps[t] * mean(seconds[t]) for t in steps) / 3600
 
 
+@torch.no_grad()
+def gradients(opt):
+    # Match the optimizer: sum local ticket gradients, then compare each modality.
+    return {
+        side: dp.sum_tensor(
+            torch.cat(
+                [
+                    opt.selected(s, p, i).flatten()
+                    for s, p, i, _ in opt.entries
+                    if (".language_model." in s.name) == (side == "text")
+                ]
+            ).float()
+        )
+        for side in ("text", "vision")
+    }
+
+
+def compare_grads(opt, original):
+    info = {}
+    for side, fast in gradients(opt).items():
+        old = original[side]
+        norm = old.norm()
+        if norm == 0:
+            info[side] = None
+        else:
+            info[side] = {
+                "cosine": float(
+                    torch.nn.functional.cosine_similarity(fast, old, dim=0, eps=1e-30)
+                ),
+                "relative_l2": float((fast - old).norm() / norm),
+            }
+    return info
+
+
+def choose_budget(pairs, remaining):
+    # Same per-task ratio for either kernel. Diagnostics are screening heuristics,
+    # not a proof of equivalence of the BF16 training trajectories.
+    checks = [v for pair in pairs.values() for v in pair["gradients"].values()]
+    ok = all(v and v["cosine"] >= 0.995 and v["relative_l2"] <= 0.10 for v in checks)
+
+    def cost(key):
+        return sum((2 if t == "MedBookVQA" else 3) * p[key] for t, p in pairs.items())
+
+    fast = bool(ok and cost("fast_s") < cost("standard_s"))
+    key = "fast_s" if fast else "standard_s"
+    # Reserve 5.5 hours beyond the probe, plus 15% for fit length drift.
+    available = (remaining - 5.5 * 3600) / 1.15 - 8 * sum(
+        p[key] for p in pairs.values()
+    )
+    unit = int(available // cost(key))
+    return {
+        "fast_fit": fast,
+        "grad_check": ok,
+        "remaining_s": int(remaining),
+        "short_steps": 14 * max(16, unit),
+        "below_224": unit < 16,
+        "weighted_fit_s": round(cost(key) / 14, 2),
+        "pairs": pairs,
+    }
+
+
 def benchmark(p, tr, schedule):
     a = p.a
+    if a.budget_file and (
+        not a.short_mrcl
+        or not a.fast_fit
+        or set(a.speed_tasks) != set(tr)
+        or not os.environ.get("MATC_SHORT_STOP_AT")
+        or a.method != "matc"
+        or a.h != 4
+    ):
+        raise ValueError("Automatic sizing requires mrcl_15h.sh auto")
+    pairs = {}
     branches = groups(p.model)
     mask = representative(branches)
     p.ref = copy.deepcopy(p.model.eval()).requires_grad_(False)
@@ -107,11 +180,41 @@ def benchmark(p, tr, schedule):
             generated = stamp()
             if meter:
                 meter.phase = "update"
-            p.backward(batch)
+            # Only run the extra standard pass once per task. Same rollout,
+            # same weights. Exclude it and the comparisons from the fast timer.
+            audit = a.fast_fit and i == 1
+            if audit:
+                p.backward(batch)
+                standard = stamp() - generated
+                original = gradients(opt)
+                p.model.zero_grad(set_to_none=True)
+            update = stamp() if audit else generated
+            fast_fit.backward(p, batch, opt)
             backward = stamp()
+            if audit:
+                check = compare_grads(opt, original)
+                del original
+            adam = stamp() if audit else backward
             opt.step()
             stop = stamp()
-            elapsed = stop - start
+            elapsed = (generated - start) + (backward - update) + (stop - adam)
+            if audit:
+                pairs[name] = {
+                    "standard_s": round(elapsed - (backward - update) + standard, 3),
+                    "fast_s": round(elapsed, 3),
+                    "gradients": check,
+                }
+                if not dp.rank():
+                    print(
+                        json.dumps(
+                            {
+                                "task": name,
+                                "standard_backward_ref_s": round(standard, 2),
+                                **pairs[name],
+                            }
+                        ),
+                        flush=True,
+                    )
             if i:
                 measured[name].append(elapsed)
             free, total = torch.cuda.mem_get_info()
@@ -123,8 +226,8 @@ def benchmark(p, tr, schedule):
                 "engine": a.engine,
                 "world_size": dp.world(),
                 "rollout_reward_s": round(generated - start, 2),
-                "backward_ref_s": round(backward - generated, 2),
-                "optimizer_s": round(stop - backward, 2),
+                "backward_ref_s": round(backward - update, 2),
+                "optimizer_s": round(stop - adam, 2),
                 "total_s": round(elapsed, 2),
                 "mean_tokens": round((p.tokens - before) / (a.batch * a.group), 1),
                 "fit_tok_s": round((p.tokens - before) / elapsed, 1),
@@ -141,6 +244,14 @@ def benchmark(p, tr, schedule):
         SparseAdam(p.model, branches[0] + branches[1], mask, baseline, lr=a.lr).apply()
         del opt, baseline
     if not dp.rank():
+        if a.budget_file:
+            budget = choose_budget(
+                pairs, float(os.environ["MATC_SHORT_STOP_AT"]) - time.time()
+            )
+            print("MRCL budget after probe:", json.dumps(budget), flush=True)
+            tmp = a.budget_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(budget, indent=2))
+            tmp.replace(a.budget_file)
         print("Timing masks only. No results or checkpoints saved.", flush=True)
         print(
             "Seconds/step, warmups excluded:",

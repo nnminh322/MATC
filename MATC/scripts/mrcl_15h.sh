@@ -5,14 +5,21 @@ cd "$(dirname "$0")/.."
 root=${MATC_ROOT:-/data/matc}
 export HF_HOME=${HF_HOME:-"$root/hf_cache"}
 export DATA_DIR=${DATA_DIR:-"$root/data"}
-export OUT=${MATC_SHORT_OUT:-"$root/runs/mrcl-15h-2gpu"}
+preset=mrcl-15h-2gpu
+runner=(bash scripts/mrcl_full.sh --engine vllm --short-mrcl)
+if [[ ${1:-} == auto ]]; then
+    preset=mrcl-15h-auto-2gpu
+    runner=(bash scripts/mrcl_auto.sh)
+    shift
+fi
+export OUT=${MATC_SHORT_OUT:-"$root/runs/$preset"}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
 export GPUS=2 BACKBONE=q3-4b METHODS=matc SEEDS=42
 unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF
 if [[ -x "$root/.venv-vllm/bin/python" ]]; then
     export PATH="$root/.venv-vllm/bin:$PATH"
 fi
-if (( $# != 0 )); then echo "Usage: bash scripts/mrcl_15h.sh" >&2; exit 2; fi
+if (( $# != 0 )); then echo "Usage: bash scripts/mrcl_15h.sh [auto]" >&2; exit 2; fi
 command -v timeout >/dev/null || { echo "GNU timeout is required" >&2; exit 2; }
 command -v flock >/dev/null || { echo "flock is required" >&2; exit 2; }
 mkdir -p "$OUT"
@@ -37,9 +44,9 @@ if (( remaining <= 180 )); then
     echo "15h window exhausted. Retained checkpoints are in $OUT" >&2
     exit 124
 fi
-echo "MRCL 224 steps · 2 GPUs · MATC seed 42 · output $OUT · timeout in ${remaining}s"
+echo "MRCL $preset · 2 GPUs · MATC seed 42 · output $OUT · timeout in ${remaining}s"
 set +e
-timeout --kill-after=60s "${remaining}s" bash scripts/mrcl_full.sh --engine vllm --short-mrcl \
+timeout --kill-after=60s "${remaining}s" "${runner[@]}" \
     2>&1 | tee -a "$OUT/console.log"
 status=$?
 set -e

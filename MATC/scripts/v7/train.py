@@ -10,6 +10,7 @@ from statistics import mean
 import torch
 
 from . import diagnostics as diag
+from . import fast_fit
 from . import parallel as dp
 from .data import catalog, read_data, write_json
 from .dense import DenseAdam
@@ -251,7 +252,7 @@ class Run:
             if meter:
                 meter.phase = "update"
             generated = time.monotonic()
-            self.policy.backward(batch)
+            fast_fit.backward(self.policy, batch, opt)
             norm = opt.step()
             if meter:
                 meter.phase = "other"
@@ -577,6 +578,7 @@ def configure(a, device, revision):
         old.setdefault("engine", "hf")
         old.setdefault("rtx96", False)
         old.setdefault("short_mrcl", False)
+        old.setdefault("fast_fit", False)
         old.setdefault("eval_repetition_penalty", 1.0)
         old.setdefault("bucket", False)
         old.setdefault("eager", False)

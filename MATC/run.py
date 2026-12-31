@@ -116,9 +116,19 @@ def arguments(argv=None):
             s.add_argument("--" + flag, type=integer)
         s.add_argument("--engine", choices=["hf", "vllm"], default="hf")
         s.add_argument(
+            "--fast-fit",
+            action="store_true",
+            help="Share prompt prefill and slice text weight gradients for sparse Qwen3-VL fit steps",
+        )
+        s.add_argument(
+            "--short-steps",
+            type=integer,
+            help="Total scheduled steps for --short-mrcl (multiple of 14, default 224)",
+        )
+        s.add_argument(
             "--short-mrcl",
             action="store_true",
-            help="32/48 steps, seen-task evaluation. Only the mrcl_15h.sh launcher sets a wall limit.",
+            help="By default 32/48 steps, seen-task evaluation. Only the mrcl_15h.sh launcher sets a wall limit.",
         )
         s.add_argument(
             "--rtx96",
@@ -145,6 +155,7 @@ def arguments(argv=None):
             help="Group similar answer lengths for backward and bound FP32 logit memory",
         )
         if name == "speed":
+            s.add_argument("--budget-file", type=Path, help=argparse.SUPPRESS)
             s.add_argument("--timed-steps", type=integer, default=2)
             s.add_argument(
                 "--speed-tasks",
@@ -179,10 +190,16 @@ def arguments(argv=None):
     full = a.profile == "full"
     if full and a.benchmark != "mrcl":
         p.error("full is the MRCL protocol. Use --benchmark mrcl")
+    if a.short_steps is not None and (
+        not a.short_mrcl or a.short_steps % 14 or a.short_steps < 224
+    ):
+        p.error("--short-steps requires --short-mrcl and a multiple of 14 >= 224")
     if a.short_mrcl:
         a.rtx96 = True
         if a.diagnostics or a.diag_images or a.method == "dense":
             p.error("Short MRCL requires a sparse method without extra probes")
+    if a.fast_fit and (not a.rtx96 or a.method == "dense"):
+        p.error("--fast-fit requires sparse --rtx96 or --short-mrcl")
     if a.rtx96 and (not full or a.engine != "vllm" or a.steps or a.epochs is not None):
         p.error("--rtx96 requires MRCL full, vLLM and its own task schedule")
     if a.eval_repetition_penalty is not None and (
@@ -274,6 +291,10 @@ def arguments(argv=None):
         suffix = "-sample" if a.sample else "-rtx96" if a.rtx96 else ""
         if a.short_mrcl:
             suffix = "-short-mrcl"
+            if a.short_steps:
+                suffix += f"-{a.short_steps}"
+        if a.fast_fit:
+            suffix += "-fast-fit"
         if a.diagnostics:
             suffix += "-diag"
         a.output_dir = (
@@ -290,7 +311,8 @@ def schedule(a, n, task=None):
         return math.ceil(a.epochs * n / a.batch)
     if a.profile == "full" and not a.steps:
         if getattr(a, "short_mrcl", False):
-            return 32 if task == "MedBookVQA" else 48
+            unit = (getattr(a, "short_steps", None) or 224) // 14
+            return unit * (2 if task == "MedBookVQA" else 3)
         if task == "MedBookVQA":
             return 300
         return 400 if getattr(a, "rtx96", False) else 600
@@ -369,6 +391,8 @@ def plan(a):
         cfg.setdefault("micro_tokens", None)
         cfg.setdefault("rtx96", False)
         cfg.setdefault("short_mrcl", False)
+        cfg.setdefault("fast_fit", False)
+        cfg.setdefault("short_steps", None)
         mismatches = [
             k
             for k in (
@@ -388,6 +412,8 @@ def plan(a):
                 "eval_repetition_penalty",
                 "rtx96",
                 "short_mrcl",
+                "fast_fit",
+                "short_steps",
             )
             if cfg[k] != getattr(a, k)
         ]
@@ -412,7 +438,7 @@ def plan(a):
     )
     if a.rtx96:
         print(
-            f"Reduced budget: {steps} steps. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions, test penalty {a.eval_repetition_penalty}"
+            f"Reduced budget: {steps} steps. Fast fit={a.fast_fit}. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions, test penalty {a.eval_repetition_penalty}"
         )
     print("Projected completions incl. all candidates:", work)
     print(

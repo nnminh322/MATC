@@ -5,10 +5,10 @@
 Chạy từ thư mục có `run.py` trên server Linux đã cài vLLM.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh auto
 ```
 
-[Hướng dẫn và giới hạn của lịch 224 bước](MATC/README.md#mrcl-15h). Tính đủ năm accuracy, MFT, MFN và MTA nếu hoàn tất. Thời hạn không tự gia hạn khi resume. Kết quả dùng ngân sách thấp hơn CPO 4B, có thể chưa hoàn tất trong 15 giờ.
+[Chế độ auto](MATC/README.md#mrcl-15h) đo tốc độ và đối chiếu gradient trên 5 task trước khi chốt số bước. Bỏ `auto` để dùng lịch cố định 224 bước hoặc tiếp tục run cũ. Tính đủ năm accuracy, MFT, MFN và MTA nếu hoàn tất. Thời hạn không tự gia hạn khi resume. Kết quả dùng ngân sách thấp hơn CPO 4B, có thể chưa hoàn tất trong 15 giờ.
 
 ## Chạy riêng MATC trên 2 × RTX PRO 6000 96 GB
 

@@ -3,9 +3,55 @@
 <a id="mrcl-15h"></a>
 ## MATC 4B với giới hạn 15 giờ trên hai RTX PRO 6000
 
-Chọn lệnh này cho **một hàng MATC seed 42 với ngân sách học rút gọn**. Nếu hoàn tất, hàng cuối có đủ 5 điểm test, MFT, MFN và MTA. Trần 15 giờ giới hạn thời gian chạy. Kết quả có thể chưa đủ khi hết giờ. Không có điểm cuối giả định cho task chưa hoàn thành.
+Mục tiêu là **một hàng MATC seed 42 với ngân sách học rút gọn**. Nếu hoàn tất, hàng cuối có đủ 5 điểm test, MFT, MFN và MTA. Trần 15 giờ giới hạn thời gian chạy. Kết quả có thể chưa đủ khi hết giờ. Không có điểm cuối giả định cho task chưa hoàn thành.
 
-### Chạy trên server đã cài vLLM và có dữ liệu
+### Đo tốc độ rồi chọn số bước trong 15 giờ
+
+Chạy lệnh sau trong tmux nếu server đã có vLLM và dữ liệu. Đồng hồ tính cả lần đo. Nếu chạy lại, script dùng lịch đã lưu và thời hạn ban đầu.
+
+```bash
+cd /root/vlegalbenchV2/draft/matc-v7/MATC
+git pull --ff-only origin main
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh auto
+```
+
+`auto` đo một bước khởi động và một bước A/B trên tập fit của từng task. Hai cách cập nhật dùng cùng trọng số, cùng 256 câu trả lời và cùng ticket giả lập mở cả hai nhánh. Phép đo dùng bản sao tạm thời, không chuyển checkpoint, gradient hay mẫu sang run chính. Script khởi chạy lại trainer từ backbone gốc. Để tái lập một so sánh continual nghiêm ngặt, khóa cùng lịch cho mọi phương pháp trước khi train và công bố việc đo tốc độ trước trên cả năm tập fit.
+
+- Trong log, `standard_backward_ref_s` và `backward_ref_s` gồm forward tham chiếu, forward policy và backward. `standard_s` và `fast_s` ước tính thời gian cả bước với cùng rollout và chi phí Adam. Thời gian A/B thêm chỉ tính vào đồng hồ 15 giờ.
+- `--fast-fit` xử lý ảnh và prompt một lần cho mỗi nhóm 8 câu trên từng model. Gradient từ mọi câu được cộng tại KV và logit dự đoán token đầu, rồi truyền ngược qua prompt, DeepStack và ViT. Prompt dài hơn 1.024 token dùng lại đường tính từng chuỗi. Phần MLP Text giữ nguyên forward và gradient đầu vào, chỉ tính gradient trọng số ở hàng hoặc cột đã chọn. Cách chọn ticket, KL, calibration, Fisher và gate giữ nguyên. BF16 có thể khác do thứ tự cộng.
+- Script chỉ chọn cách mới khi nhanh hơn theo trung bình có trọng số và cả hai nhánh ở cả năm task có cosine gradient ≥ 0,995, sai số L2 tương đối ≤ 10% sau khi cộng hai GPU. Nếu thiếu tín hiệu hoặc lệch quá ngưỡng, script chọn cách cũ. Đây là ngưỡng sàng lọc cho một batch mỗi task. Nếu phép đo gặp lỗi thực thi hoặc OOM, script dừng.
+- Sau phép đo, script chừa 5,5 giờ cho khởi động lại, calibration, gate, history, đánh giá và I/O. Thời gian fit dự trù thêm 15%, gồm tối đa 8 bước thử thêm mỗi task. Script chọn số nguyên lớn nhất `u` sao cho lịch `[2u, 3u, 3u, 3u, 3u]` vừa ngân sách ước tính. Nếu `u < 16`, script cảnh báo và vẫn thử 224 bước trong thời gian còn lại. Các khoản dự phòng là giả định. Task sau có thể sinh câu dài hơn. Giới hạn 15 giờ có thể ngắt run trước khi có đủ bảng.
+
+Ví dụ nếu còn 14 giờ 30 phút đến mốc dừng mềm sau phép đo, và cả năm task có cùng thời gian mỗi bước, lịch sẽ như bảng dưới. Đây là các kịch bản tính toán, chưa có số đo GPU cho cách mới.
+
+| Giây/bước | Số bước chính | Số câu rollout chính |
+|---:|---:|---:|
+| 84,9 | 280 | 71.680 |
+| 75 | 322 | 82.432 |
+| 70 | 350 | 89.600 |
+| 65 | 392 | 100.352 |
+
+Xem lịch đã chốt, số đo từng task và tiến trình trong cửa sổ khác.
+
+```bash
+R=/data/matc/runs/mrcl-15h-auto-2gpu
+tail -n 10 "$R/console.log"
+cat "$R/budget.json"           # sau khi đo đủ 5 task
+cat "$R/matc-s42/live.md"     # khi train
+cat "$R/table-s42.md"         # khi hoàn tất
+```
+
+Để chạy baseline cùng ngân sách, dùng lại giá trị `short_steps` của MATC trong `--short-mrcl --short-steps N`, cùng cờ `--fast-fit` nếu `fast_fit` là true. Chỉ dùng cho phương pháp sparse. Ví dụ bên dưới chạy Text-only nếu MATC đã chọn 350 bước và cách tính mới. Lệnh này chạy riêng ngoài đồng hồ của MATC.
+
+```bash
+source /data/matc/.venv-vllm/bin/activate
+unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF
+HF_HOME=/data/matc/hf_cache DATA_DIR=/data/matc/data CUDA_VISIBLE_DEVICES=0,1 \
+GPUS=2 METHODS=text SEEDS=42 OUT=/data/matc/runs/text-350 \
+bash scripts/mrcl_rtx.sh train --short-mrcl --short-steps 350 --fast-fit
+```
+
+### Lịch cố định 224 bước hoặc tiếp tục run cũ
 
 Trong tmux, chạy từ thư mục chứa `run.py`. Linux cần GNU `timeout` và `flock`. Xem [môi trường vLLM](#mrcl-rtx) nếu cài từ đầu.
 
@@ -28,7 +74,7 @@ cat "$R/table-s42.md"
 ### Phần được giữ và phần được rút gọn
 
 - Qwen3-VL-4B-Instruct, BF16, 32 prompt × 8 câu mỗi bước trên hai GPU, LR 5e-6, trần 2.048 token cho cả train và test. Giữ cách đề cử, H=4, calibration 128 ảnh mỗi nhánh, gate tối đa 512 ảnh × 4 lượt, history 256 ảnh. Không hạ ngưỡng để ép chọn Vision.
-- MedBookVQA 32 bước, Navigation, We-Math2, Puzzle và FinMME 48 bước mỗi task. Tổng cộng 224 bước giữ lại theo lịch, thêm tối đa 40 bước thử ứng viên. CPO 4B dùng 2.700 bước. Mức giảm này có thể làm giảm khả năng học và thay đổi lựa chọn ticket. Ghi rõ ngân sách khi dẫn kết quả. Các số CPO trong bảng chỉ để tham khảo.
+- Với lịch cố định, MedBookVQA 32 bước, Navigation, We-Math2, Puzzle và FinMME 48 bước mỗi task. Tổng cộng 224 bước giữ lại theo lịch, thêm tối đa 40 bước thử ứng viên. CPO 4B dùng 2.700 bước. Mức giảm này có thể làm giảm khả năng học và thay đổi lựa chọn ticket. Ghi rõ ngân sách khi dẫn kết quả. Các số CPO trong bảng chỉ để tham khảo.
 - Sau từng task, chấm toàn bộ test của những task đã học theo [lịch đánh giá CPO](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/scripts/GRPO-CL-4B/eval.sh). Tổng 18.096 lượt test, trong đó 6.258 ở checkpoint cuối. Các ô trước khi học để trống. MFT, MFN, MTA, Forget và FM vẫn tính được. Không có zero-shot tự chạy hay Learn. Trạng thái sau task cuối bỏ qua cập nhật Fisher vì không còn task tiếp theo.
 - Hai GPU chia theo prompt cho calibration, train và gate, chia theo ảnh cho history. Gradient được cộng trước phép biến đổi Adam trong calibration. Fisher cộng bình phương gradient từng câu. Chuyển tensor FP32 của bước Text giả định trong calibration sang RAM, khoảng 10 GiB bổ sung mỗi tiến trình. VRAM trống ở cuối bước fit chưa phản ánh đỉnh sử dụng của tất cả các chặng.
 

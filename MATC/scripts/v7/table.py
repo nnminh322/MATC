@@ -50,6 +50,8 @@ KEYS = (
     "eval_repetition_penalty",
     "rtx96",
     "short_mrcl",
+    "fast_fit",
+    "short_steps",
 )
 METRICS = ["MFT", "MFN", "MTA", "Learn", "Forget", "FM"]
 
@@ -86,6 +88,7 @@ def compare(paths, out=None):
             "eval_repetition_penalty": 1.0,
             "rtx96": False,
             "short_mrcl": False,
+            "fast_fit": False,
             "bucket": False,
             "eager": False,
             "world_size": 1,

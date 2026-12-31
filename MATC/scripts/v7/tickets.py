@@ -332,6 +332,7 @@ class SparseAdam:
     def __init__(self, model, gs, mask, previous=None, lr=LR):
         self.model = model
         self.entries = []
+        self.sliced = {}
         params = activate(model, parameters([g for g in gs if g.group_id in mask]))
         masters = {}
         for g in gs:
@@ -356,10 +357,16 @@ class SparseAdam:
             else None
         )
 
+    def selected(self, s, p, idx):
+        if s.name in self.sliced:
+            return self.sliced[s.name].grad
+        return p.grad.index_select(s.axis, idx)
+
     @torch.no_grad()
     def step(self):
         for s, p, idx, m in self.entries:
-            m.grad = sum_tensor(p.grad.index_select(s.axis, idx).float())
+            m.grad = sum_tensor(self.selected(s, p, idx).float())
+        self.sliced.clear()
         self.model.zero_grad(set_to_none=True)
         if not self.opt:
             return
