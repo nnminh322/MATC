@@ -167,6 +167,10 @@ def choose_budget(pairs, remaining):
 
 def benchmark(p, tr, schedule):
     a = p.a
+    if a.kernel_report:
+        from . import kernel_bench
+
+        return kernel_bench.benchmark(p, tr)
     if a.budget_file and (
         not a.short_mrcl
         or not a.fast_fit

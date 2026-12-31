@@ -1,5 +1,36 @@
 # MATC: Modality-Aware Ticket Calibration for Continual VLM Reasoning
 
+<a id="kernel-bench"></a>
+## Đo riêng gradient thưa, checkpointing và padding trên hai GPU
+
+Từ server đã cài vLLM và có dữ liệu, chạy trong tmux.
+
+```bash
+cd /root/vlegalbenchV2/draft/matc-v7/MATC && git pull --ff-only origin main && CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_kernel_bench.sh
+```
+
+Lệnh chỉ gọi `speed`. Mỗi lần đo có thư mục riêng `/data/matc/runs/fit-kernels-*/` chứa `benchmark.log` và `report.json`. Không tự chạy main, không lưu checkpoint. Mỗi task có một bước khởi động với Adam trên model tạm và mặc định một batch đo. Có thể đặt `TIMED_STEPS=2` để tăng số batch. Dùng Qwen3-VL-4B BF16, 32 prompt × 8 câu, trần 2.048 token, 128 chuỗi đồng thời mỗi GPU, KV 18 GiB và seed riêng từng câu. Không dùng batch sampling trong phép đo này.
+
+Các phương án dùng chung rollout, trọng số, mask thử nghiệm và trạng thái Adam trong mỗi batch. Chỉ bản chuẩn cập nhật model tạm giữa các batch. Script khôi phục trọng số trước khi chuyển task. Không dùng tập test. Đo Navigation trước vì đây là task mà đường tính dùng chung prefix trước đây cho sai lệch Vision lớn nhất.
+
+| Giá trị của `--fit-kernel` | Thay đổi trong bước fit |
+|---|---|
+| `standard` | Backward gốc, giữ làm đối chứng |
+| `sparse` | Chỉ tính gradient trọng số trên hàng hoặc cột MLP Text thuộc ticket. Giữ đầy đủ gradient truyền về Vision |
+| `checkpoint` | Giữ activation ở một số block cuối decoder tùy số vị trí đã pad để giảm tính lại. ViT giữ checkpointing gốc |
+| `padding` | Xếp microbatch theo cả độ dài prompt và câu trả lời. Không tăng tổng vị trí đã pad hoặc số microbatch so với lịch cũ |
+| `sparse-checkpoint`, `sparse-padding`, `checkpoint-padding` | Từng cặp kỹ thuật |
+| `combined` | Cả ba kỹ thuật |
+
+Các cấu hình trong bảng đều xử lý toàn bộ chuỗi, không dùng chung KV prefix. Không kết hợp với cờ cũ `--fast-fit`. Script đo riêng `prefix` trên batch đầu của Navigation để chẩn đoán. Kết quả đó không được dùng làm cấu hình train. Calibration, quy tắc chọn ticket, KL, reward, gate và Fisher giữ nguyên.
+
+**Đọc báo cáo.** Chờ `complete=true`. Mỗi cấu hình phải đạt cosine ≥ 0,9999 và sai số L2 tương đối ≤ 1,5% trên gradient và bước AdamW mô phỏng từ moment hiện tại, riêng cho Text và Vision, sau khi cộng gradient hai GPU. Đây là ngưỡng sàng lọc do dự án chọn. Một batch đạt ngưỡng chưa bảo đảm mọi bước sau sẽ tương đương. Trường `rejected` ghi task đầu tiên không đạt hoặc gặp OOM khi backward. Các task sau bỏ qua cấu hình đã trượt. Nếu lần lặp lại bản chuẩn cũng trượt, `reference_stable=false` và chỉ giữ `standard`.
+
+- `records.Navigation[0]` chứa thời gian từng phương án, mức padding, số token, VRAM và bốn phép so khớp. `repeat` là lần lặp lại bản chuẩn.
+- `recommended_kernel` chỉ chọn cấu hình mới nếu nhanh hơn ít nhất 2% trên trung bình có trọng số của cả năm task. `profiles` liệt kê các cấu hình đạt, dự toán `projected_hours`, `fits_504` và `steps_15h`. Thời gian đối chứng lấy lần nhanh hơn giữa hai lần chạy chuẩn.
+- Dự toán cho **một lần train riêng** chừa 5 phút trước hạn, 5,5 giờ cho các phần ngoài fit, tối đa 40 bước thử thêm và 15% dự phòng thời gian fit. Với tốc độ đồng đều, 504 bước cần khoảng 54,2 giây/bước tính cả rollout. Không tăng số bước bằng cách cắt chuỗi hoặc giảm batch. Nếu dự toán dưới 224 bước thì không dùng lịch ngắn hiện tại để hứa hoàn tất trong 15 giờ.
+- Khi đã chốt, dùng `--fit-kernel` với `--short-mrcl --fast-rollout` và số bước đã chọn trong `--short-steps` của launcher `mrcl_rtx.sh train`. Launcher này không có watchdog 15 giờ. Báo cáo đo hiệu năng không phải file `budget.json` của chế độ `turbo`. Cần so sánh điểm số thực tế và ghi rõ ngân sách khi đối chiếu với CPO.
+
 <a id="mrcl-15h"></a>
 ## MATC 4B với giới hạn 15 giờ trên hai RTX PRO 6000
 

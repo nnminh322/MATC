@@ -1,6 +1,6 @@
 """Optional Qwen3-VL fit kernels. Calibration and Fisher still use dense gradients."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 
 import torch
@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 
+from .fit_plan import KERNELS, saved_layers
 from .policy import TokenLogP, objective
 
 
@@ -185,10 +186,66 @@ def group_backward(p, batch, start):
     policy.propagate()
 
 
-def backward(p, batch, opt):
-    if not getattr(p.a, "fast_fit", False):
+@contextmanager
+def retain_activations(model, count):
+    """Keep the final decoder blocks' activations. Leave ViT checkpointed."""
+    layers = model.model.language_model.layers
+    changed = []
+    try:
+        for layer in reversed(layers):
+            if len(changed) >= count:
+                break
+            if layer.gradient_checkpointing:
+                changed.append(layer)
+                layer.gradient_checkpointing = False
+        yield
+    finally:
+        for layer in changed:
+            layer.gradient_checkpointing = True
+
+
+def full_sequences(p, batch, opt, features):
+    rows, answers, adv, total, _ = batch
+    p.model.train()
+    p.model.zero_grad(set_to_none=True)
+    stats = {"chunks": 0, "positions": 0, "retained_layer_tokens": 0}
+    with sliced_text(opt) if "sparse" in features else nullcontext({}) as proxies:
+        wide_ticket = len(proxies) >= 2 * len(p.model.model.language_model.layers)
+        for idx, inp, y, mask in p.chunks(rows, answers, tight="padding" in features):
+            positions = inp["input_ids"].numel() + y.numel()
+            keep = (
+                saved_layers(
+                    positions, len(p.model.model.language_model.layers), wide_ticket
+                )
+                if "checkpoint" in features
+                else 0
+            )
+            stats["chunks"] += 1
+            stats["positions"] += positions
+            stats["retained_layer_tokens"] += positions * keep
+            with torch.no_grad():
+                ref = p.logp(p.ref, inp, y, mask)
+            with retain_activations(p.model, keep) if keep else nullcontext():
+                lp = p.logp(p.model, inp, y, mask)
+                objective(lp, ref, adv[idx], mask, total).backward()
+        opt.sliced = proxies
+    return stats
+
+
+def backward(p, batch, opt, *, kernel=None):
+    if kernel is None:
+        kernel = (
+            "legacy"
+            if getattr(p.a, "fast_fit", False)
+            else getattr(p.a, "fit_kernel", "standard")
+        )
+    if kernel == "standard":
         p.backward(batch)
         return
+    if kernel in KERNELS:
+        return full_sequences(p, batch, opt, KERNELS[kernel])
+    if kernel not in ("legacy", "prefix"):
+        raise ValueError(f"Unknown fit kernel {kernel}")
     if p.model.config.text_config.attention_dropout or p.ref.training:
         raise ValueError(
             "Shared prefill requires dropout-free Qwen3-VL and an eval reference"
@@ -202,7 +259,7 @@ def backward(p, batch, opt):
     # enabled and checkpoints each suffix block with a read-only prefix.
     p.model.eval()
     try:
-        with sliced_text(opt) as proxies:
+        with sliced_text(opt) if kernel == "legacy" else nullcontext({}) as proxies:
             for start in range(0, len(rows), g):
                 group_backward(p, batch, start)
             opt.sliced = proxies

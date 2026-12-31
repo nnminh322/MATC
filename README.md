@@ -1,5 +1,13 @@
 # MATC V7 · Hướng dẫn chạy từ A đến Z
 
+## Benchmark riêng trên hai GPU
+
+[Kiểm tra gradient và bước AdamW trên cả năm task](MATC/README.md#kernel-bench) trước khi chọn cấu hình train. Chạy từ thư mục có `run.py`. Lệnh này dừng sau khi ghi báo cáo.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_kernel_bench.sh
+```
+
 ## Giới hạn 15 giờ cho một hàng MATC
 
 Chạy từ thư mục có `run.py` trên server Linux đã cài vLLM.

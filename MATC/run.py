@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from scripts.v7.data import ROOT, SEQUENCES, catalog, prepare, read_data
+from scripts.v7.fit_plan import KERNELS
 
 # prompt batch, group size, train steps per task (None = one pass, min 64),
 # cal per modality, gate images, draws/image, test limit, history size, generation cap, image tokens
@@ -126,6 +127,12 @@ def arguments(argv=None):
             help="Batch RNG draws in unpaired fit rollouts only. Requires --fast-rollout",
         )
         s.add_argument(
+            "--fit-kernel",
+            choices=list(KERNELS),
+            default="standard",
+            help="Full-sequence fit optimizations, without shared prefix",
+        )
+        s.add_argument(
             "--fast-fit",
             action="store_true",
             help="Share prompt prefill and slice text weight gradients for sparse Qwen3-VL fit steps",
@@ -165,6 +172,11 @@ def arguments(argv=None):
             help="Group similar answer lengths for backward and bound FP32 logit memory",
         )
         if name == "speed":
+            s.add_argument(
+                "--kernel-report",
+                type=Path,
+                help="Benchmark each fit kernel against full backward on identical rollouts, then exit",
+            )
             s.add_argument("--budget-file", type=Path, help=argparse.SUPPRESS)
             s.add_argument("--timed-steps", type=integer, default=2)
             s.add_argument(
@@ -212,6 +224,21 @@ def arguments(argv=None):
         p.error("--batch-sampling requires --fast-rollout")
     if a.fast_rollout and not a.rtx96:
         p.error("--fast-rollout requires --rtx96 or --short-mrcl")
+    if a.fit_kernel != "standard" and (
+        a.fast_fit or a.method == "dense" or not a.rtx96
+    ):
+        p.error("--fit-kernel requires a sparse RTX preset without --fast-fit")
+    if getattr(a, "kernel_report", None) and (
+        a.fast_fit
+        or a.fit_kernel != "standard"
+        or a.budget_file
+        or not a.short_mrcl
+        or set(a.speed_tasks) != set(SEQUENCES["mrcl"])
+        or a.h not in (None, 4)
+    ):
+        p.error(
+            "--kernel-report requires --short-mrcl on all five tasks with H=4 and no other kernel or budget selector"
+        )
     if a.fast_fit and (not a.rtx96 or a.method == "dense"):
         p.error("--fast-fit requires sparse --rtx96 or --short-mrcl")
     if a.rtx96 and (not full or a.engine != "vllm" or a.steps or a.epochs is not None):
@@ -307,6 +334,8 @@ def arguments(argv=None):
             suffix = "-short-mrcl"
             if a.short_steps:
                 suffix += f"-{a.short_steps}"
+        if a.fit_kernel != "standard":
+            suffix += "-" + a.fit_kernel
         if a.fast_fit:
             suffix += "-fast-fit"
         if a.fast_rollout:
@@ -409,6 +438,7 @@ def plan(a):
         cfg.setdefault("micro_tokens", None)
         cfg.setdefault("rtx96", False)
         cfg.setdefault("short_mrcl", False)
+        cfg.setdefault("fit_kernel", "standard")
         cfg.setdefault("fast_fit", False)
         cfg.setdefault("fast_rollout", False)
         cfg.setdefault("batch_sampling", False)
@@ -432,6 +462,7 @@ def plan(a):
                 "eval_repetition_penalty",
                 "rtx96",
                 "short_mrcl",
+                "fit_kernel",
                 "fast_fit",
                 "fast_rollout",
                 "batch_sampling",
@@ -460,7 +491,7 @@ def plan(a):
     )
     if a.rtx96:
         print(
-            f"Reduced budget: {steps} steps. Fast fit={a.fast_fit}. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions, test penalty {a.eval_repetition_penalty}"
+            f"Reduced budget: {steps} steps. Fast fit={a.fast_fit}. Kernel={a.fit_kernel}. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions, test penalty {a.eval_repetition_penalty}"
         )
     print("Projected completions incl. all candidates:", work)
     print(

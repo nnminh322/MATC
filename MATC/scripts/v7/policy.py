@@ -15,6 +15,7 @@ from src.matc_visual import (
 )
 
 from .diagnostics import concentration, contrast
+from .fit_plan import plan
 
 INSTRUCTION = (
     "\nReason inside <think>...</think>. Then put the final answer alone in "
@@ -315,28 +316,24 @@ class Policy:
         logits = logits.float()
         return logits.gather(-1, y[..., None]).squeeze(-1) - logits.logsumexp(-1)
 
-    def chunks(self, rows, answers):
-        # Right-pad only the local answers. Prompt padding is on the left.
-        order = range(len(rows))
-        if getattr(self.a, "bucket", False):
-            order = sorted(order, key=lambda j: len(answers[j]))
-        # Peak activations depend on padded prompt AND completion lengths.
-        # Never drop a sequence. A long singleton is processed intact.
+    def chunks(self, rows, answers, tight=False):
+        # Left-pad prompts and right-pad completions. Keep original indices
+        # for the advantages, visual weights and global loss normalization.
         cap = getattr(self.a, "micro_tokens", None)
-        start = 0
-        while start < len(order):
-            idx = []
-            longest_q = longest_a = 0
-            for j in order[start : start + self.a.micro_batch]:
-                if cap:
-                    longest_q = max(
-                        longest_q, self.encoded(rows[j])["input_ids"].shape[1]
-                    )
-                    longest_a = max(longest_a, len(answers[j]))
-                    if idx and (longest_q + longest_a) * (len(idx) + 1) > cap:
-                        break
-                idx.append(j)
-            start += len(idx)
+        q = (
+            [self.encoded(r)["input_ids"].shape[1] for r in rows]
+            if cap or tight
+            else [0] * len(rows)
+        )
+        lengths_a = list(map(len, answers))
+        for idx in plan(
+            q,
+            lengths_a,
+            self.a.micro_batch,
+            cap,
+            getattr(self.a, "bucket", False),
+            tight,
+        ):
             local = [answers[j] for j in idx]
             y = pad_sequence(local, batch_first=True, padding_value=self.pad)
             lengths = torch.tensor([len(x) for x in local], device=y.device)

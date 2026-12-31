@@ -584,6 +584,7 @@ def configure(a, device, revision):
         old.setdefault("engine", "hf")
         old.setdefault("rtx96", False)
         old.setdefault("short_mrcl", False)
+        old.setdefault("fit_kernel", "standard")
         old.setdefault("fast_fit", False)
         old.setdefault("fast_rollout", False)
         old.setdefault("batch_sampling", False)
