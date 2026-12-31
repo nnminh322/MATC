@@ -1,5 +1,15 @@
 # MATC V7 · Hướng dẫn chạy từ A đến Z
 
+## Chạy riêng MATC trên 2 × RTX PRO 6000 96 GB
+
+[Hướng dẫn cấu hình 1.900 bước, đo GPU và đọc bảng](MATC/README.md#rtx96). Sau khi cài môi trường vLLM, chạy từ thư mục có `run.py`.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS=matc SEEDS=42 bash scripts/mrcl_rtx.sh train --rtx96
+```
+
+Kết quả ở `runs/mrcl-rtx96-2gpu/table-s42.md`. Vẫn chấm đủ năm task và ba metric tổng hợp. Lịch 300/400 bước giảm ngân sách so với 300/600 của CPO 4B. Lệnh không có `--rtx96` giữ lịch 2.700 bước.
+
 ## Đo tốc độ MRCL trên RTX PRO 6000
 
 [Hướng dẫn vLLM cho một hoặc hai GPU](MATC/README.md#mrcl-rtx) có lệnh cài riêng, đo cả bước học trên 5 task, chạy bảng và phương án HF dự phòng. Đây là backend thử nghiệm cho Qwen3-VL-4B. Chưa đo trên phần cứng 96 GB. Sau khi cài, chạy từ thư mục chứa `run.py`.

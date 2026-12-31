@@ -72,3 +72,20 @@ def fit_batch(p, prompts):
         "format_only": int(other),
         "reward": reward / world(),
     }
+
+
+def gate_scores(p, images, draws, seed):
+    """Shard whole images and their paired draws. Reassemble in the locked panel order."""
+    size = world() if getattr(p.a, "rtx96", False) else 1
+    index = rank() if size > 1 else 0
+    before = p.tokens, p.completions, p.truncated
+    torch.manual_seed(seed + index * 10000000)
+    local = [r for r in images[index::size] for _ in range(draws)]
+    _, scores = p.sample(local, 0.5)
+    means = scores[:, 0].reshape(-1, draws).mean(1)
+    if size == 1:
+        return means.tolist()
+    sum_counts(p, before)
+    full = means.new_zeros(len(images))
+    full[index::size] = means
+    return sum_tensor(full).tolist()

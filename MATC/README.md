@@ -1,5 +1,43 @@
 # MATC: Modality-Aware Ticket Calibration for Continual VLM Reasoning
 
+<a id="rtx96"></a>
+## Một dòng MATC trên 2 × RTX PRO 6000 96 GB
+
+Dùng preset `--rtx96` khi ưu tiên có đủ 5 điểm cuối và MFT, MFN, MTA sớm. Chạy đủ 5 task, chấm 6.258 câu tại mỗi mốc T0–T5. Ngân sách học **1.900 bước** thấp hơn 2.700 bước trong bảng 4B của CPO. Ghi rõ khác biệt này khi báo cáo. Dùng cùng preset cho mọi hàng so sánh trực tiếp. Chưa có kết quả xác nhận tốc độ, VRAM hay độ chính xác của cấu hình này trên GPU thật.
+
+Cài [môi trường vLLM](#mrcl-rtx) trước. Từ thư mục có `run.py`, lệnh sau chạy riêng MATC seed 42 và tự tiếp tục từ checkpoint cùng cấu hình nếu chạy lại.
+
+```bash
+git pull --ff-only origin main
+source .venv-vllm/bin/activate
+unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF
+CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS=matc SEEDS=42 bash scripts/mrcl_rtx.sh train --rtx96
+```
+
+Sau khi xong, xem `runs/mrcl-rtx96-2gpu/table-s42.md`. Dòng cuối của bảng tham khảo là MATC (ours, 1900 steps). Các số công bố từ [Table 2](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/assets/qwen3-vl-4b-mrcl.png) chỉ để đối chiếu. Bảng WIN/LOSS dành riêng cho các phương pháp tự chạy cùng giao thức. Đặt `DATA_DIR` nếu cần trỏ về index cũ. Đặt `OUT` riêng khi đổi cấu hình.
+
+| Thành phần | Cấu hình đề xuất | Lý do |
+|---|---|---|
+| Backbone, train | Qwen3-VL-4B-Instruct BF16, LR 5e-6 cố định, 32 prompt × 8, nhiệt độ 0,8, tối đa 2.048 token | Giữ số mẫu để ước lượng advantage và độ dài suy luận. Giữ objective, KL, ticket và gate của MATC |
+| Bước học | 300 MedBookVQA, 400 mỗi task còn lại | Mượn lịch bước của [GSPO 8B trong repo CPO](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/scripts/GSPO-CL-8B/gspo.sh). [4B gốc](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/scripts/GSPO-CL-4B/gspo.sh) dùng 300/600. Bớt 204.800 rollout fit, có rủi ro giảm khả năng học task mới |
+| vLLM trên mỗi GPU | 96 chuỗi đồng thời, 18 GiB KV, nhóm tối đa 96 prompt riêng biệt | Mỗi GPU nhận 16 prompt × 8 rollout khi fit. KV BF16 xấp xỉ 144 KiB/token (36 tầng × 8 KV head × 128 × 2 × 2 byte), nên 18 GiB chứa khoảng 131.072 token trước khi tính block và chia sẻ prefix. Không đảm bảo 96 câu chạm trần cùng lúc |
+| Backward | Tối đa 8 câu, khoảng 8.192 vị trí gồm cả padding cho mỗi microbatch | Giữ mẫu dài nguyên vẹn và giảm số câu xử lý đồng thời khi cần |
+| Gate | Chia ảnh cho hai GPU, giữ 4 lần sinh/ảnh, ghép lại theo thứ tự ban đầu | Mỗi ảnh chỉ chấm trên một GPU cho mỗi nhánh. Dùng seed ghép cặp giữa các nhánh. Một số phép đo khác như Fisher vẫn tính lặp |
+| Test | Greedy, repetition penalty 1,05 theo [inference gốc](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/src/eval/inference.py#L214-L217) | Chỉ thay ở test. Train và gate giữ 1,0. Khi tiếp tục các run full cũ dùng `--eval-repetition-penalty 1.0` |
+
+Để đo trước khi chạy dài, thay `train` bằng `speed` và giữ `--rtx96`. Lệnh này chỉ dùng để đo. Có thể theo dõi trực tiếp trong lúc train mà không chạy speed.
+
+```bash
+R=runs/mrcl-rtx96-2gpu/matc-s42
+tail -f "$R"/gpu-rank*.jsonl
+# Trong terminal khác
+tail -f "$R/events.jsonl"
+```
+
+Các file theo rank lấy mẫu NVML khoảng mỗi giây nếu driver hỗ trợ. `gpu_busy_pct` đo tỷ lệ thời gian GPU có kernel chạy, `memory_io_busy_pct` đo tỷ lệ thời gian bộ nhớ đang đọc/ghi, `used_gib` đo VRAM toàn thiết bị gồm cả vLLM và tiến trình khác. Đánh giá mức tăng tốc bằng giây/bước và token/giây ở độ dài tương đương. Đỉnh VRAM lấy mẫu có thể bỏ sót xung ngắn. Khi vLLM gặp preemption liên tục, xem lại KV và số chuỗi đồng thời. Nếu thiếu bộ nhớ lúc backward, giảm `--micro-tokens` với một thư mục run mới, giữ nguyên trần sinh.
+
+Trần chi phí một seed là 576.428 câu nếu có cả hai ứng viên trên mọi task, so với 781.228 câu trước đây. Ở trung bình 512 token/câu, cần khoảng 3.416 token/giây hiệu dụng toàn cụm để xong trong 24 giờ. Đây là điều kiện về tốc độ, không phải dự báo. Xem `effective_tok_s` sau checkpoint để có số đo gồm cả thời gian ngoài fit.
+
 <a id="mrcl-rtx"></a>
 ## MRCL full trên 1–2 RTX PRO 6000 96 GB
 
@@ -69,7 +107,7 @@ CUDA_VISIBLE_DEVICES=0,1 GPUS=2 OUT=runs/mrcl-hf-2gpu METHODS="matc text raw2" b
 ### 4. Giao thức và giới hạn
 
 - Mỗi GPU chạy một trainer và một worker vLLM. Hai GPU chia theo prompt, mỗi GPU nhận 16 prompt × 8 rollout mỗi bước fit. Không dành riêng GPU thứ hai cho inference. Một số việc như calibration và Fisher vẫn chạy lặp trên các GPU.
-- `--gen-batch 64` là số chuỗi tối đa chạy đồng thời trên mỗi worker, `--kv-gib 12` là dung lượng KV mỗi GPU. Tám câu cùng prompt dùng chung đầu vào ảnh và các request được xếp lịch liên tục. ViT và merger hiện tại của trainer tạo đặc trưng ảnh gồm cả DeepStack. Trước mỗi nhóm request, worker nạp lại các trọng số decoder qua CUDA IPC và xoá cache KV, encoder. Trainer chờ sinh xong mới cập nhật. Không dùng policy trễ một bước.
+- `--gen-batch 64` là số chuỗi tối đa chạy đồng thời trên mỗi worker, `--kv-gib 12` là dung lượng KV mỗi GPU. Tám câu cùng prompt dùng chung đầu vào ảnh và các request được xếp lịch liên tục. ViT và merger hiện tại của trainer tạo đặc trưng ảnh gồm cả DeepStack. Trước mỗi lần gọi sinh, worker nạp lại các trọng số decoder qua CUDA IPC và xoá cache KV, encoder. Trainer chờ sinh xong mới cập nhật. Không dùng policy trễ một bước.
 - `--micro-batch 4` và `--bucket` gom các chuỗi có độ dài gần nhau sau khi tính advantage, giữ đúng chỉ số gốc của từng câu, trọng số thị giác và mẫu số token toàn cục. Phép tính log-probability dùng FP32 theo từng đoạn 256 vị trí. **256 ở đây chỉ là kích thước xử lý nội bộ. Trần sinh vẫn là 2.048 token.**
 - Chương trình đối chiếu ID prompt, số câu và điều kiện dừng. Khi khởi động, chương trình so token greedy với logits HF trên 3 prompt fit, dừng nếu chênh trên 1 logit. `speed` kiểm tra thêm sau bước làm nóng. Đây là kiểm tra lỗi lớn. Khác biệt kernel, thứ tự cộng gradient và RNG có thể làm thay đổi rollout, ticket và kết quả dù cùng seed. Không trộn backend, số GPU hay tham số thực thi khác nhau trong một bảng.
 - Giữ nguyên MATC, ngân sách 32 × 8, 300/600 bước, LR 5e-6, sampling, dữ liệu, prompt, reward và test của profile full. Các khác biệt với CPO về optimizer, lịch LR, KL và tái sử dụng rollout vẫn tồn tại. Xem [giao thức đầy đủ](#mrcl-full). So sánh trực tiếp giữa các hàng tự chạy. Số paper chỉ để tham khảo.
@@ -155,7 +193,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 GPUS=8 SEEDS="42 43 44" \
   OUT=runs/mrcl-8gpu bash scripts/mrcl_full.sh
 ```
 
-Script dùng Bash, chạy từng phương pháp lần lượt. `GPUS` là số tiến trình trong một máy. Nếu chọn nhiều GPU, bỏ giới hạn `CUDA_VISIBLE_DEVICES=0` của ví dụ cài đặt hoặc chỉ rõ danh sách như trên. Batch toàn cục phải chia hết cho số GPU. Các replica dùng torchrun/NCCL, chia theo prompt để toàn bộ G câu cùng prompt ở cùng rank. Loss chia cho tổng số token hợp lệ toàn cục rồi cộng gradient. Mỗi GPU chứa một bản model. Calibration và phần lớn phép đo lịch sử vẫn lặp trên các replica. Chỉ rank 0 ghi checkpoint. Không có ZeRO-3.
+Script dùng Bash, chạy từng phương pháp lần lượt. `GPUS` là số tiến trình trong một máy. Nếu chọn nhiều GPU, bỏ giới hạn `CUDA_VISIBLE_DEVICES=0` của ví dụ cài đặt hoặc chỉ rõ danh sách như trên. Batch toàn cục phải chia hết cho số GPU. Các replica dùng torchrun/NCCL, chia theo prompt để toàn bộ G câu cùng prompt ở cùng rank. Loss chia cho tổng số token hợp lệ toàn cục rồi cộng gradient. Mỗi GPU chứa một bản policy phía trainer. Calibration và phần lớn phép đo lịch sử vẫn lặp trên các replica. Chỉ rank 0 ghi checkpoint. Không có ZeRO-3.
 
 Mặc định `OUT=runs/mrcl-full-q3-4b`, `DATA_DIR=data`, `BACKBONE=q3-4b`, `SEEDS=42`. Có thể đổi sang `BACKBONE=q3-8b` với ngân sách bộ nhớ lớn hơn. Dùng `METHODS="matc text raw2"` để chạy ba hàng trọng tâm trước. Khi gọi lại, danh sách phải chứa cả các hàng muốn so. Dùng thư mục mới nếu đổi hyperparameter hoặc số GPU. Script có thể tiếp tục train từ progress.pt mỗi 32 bước và từ ranh giới task. Cấu hình thay đổi sẽ bị kiểm tra. Khi đã xong toàn bộ, chỉ cần lệnh bảng trên CPU.
 
@@ -188,7 +226,7 @@ python run.py table "$ROOT"/{matc,text,recal,raw2,answer,dense}-s42 --out "$ROOT
 | Backbone | Qwen/Qwen3-VL-4B-Instruct, BF16, DeepStack. Không chuyển ticket giữa Qwen2.5 và Qwen3 |
 | Lịch | 300 bước MedBookVQA, sau đó 600 mỗi task Navigation, We-Math2, Puzzle, FinMME. LR 5e-6. CPO dùng max_steps. Không cộng thêm số epoch |
 | Batch | 32 prompt × 8 câu = 256 câu/bước, tương ứng 8 GPU × 8 câu/GPU × tích lũy 4. Mặc định sinh 4 câu/lượt/GPU và backward từng câu |
-| Đầu vào và sinh | Tối đa 2.048 token trả lời. Ảnh train 128–512 token mục tiêu, eval 8–512. Nhiệt độ train 0,8. Greedy ở test, giữ nhiệt độ 0,5 cho gate |
+| Đầu vào và sinh | Tối đa 2.048 token trả lời. Ảnh train 128–512 token mục tiêu, eval 8–512. Nhiệt độ train 0,8. Greedy và repetition penalty 1,05 ở test, giữ nhiệt độ 0,5 cho gate |
 | Reward và test | Dùng prompts_2.yaml, accuracy_reward theo task và length_reward của MRCL, gồm điểm tiền tố cho Navigation khi train. Test dùng quy tắc lấy hộp cuối hoặc toàn văn của inference.py và ExactMatchEvaluator của repo gốc, gồm điểm thành phần FinMME. Mỗi mốc chấm đủ 589 + 544 + 3.725 + 400 + 1.000 câu |
 | MATC | Tối đa 0,5% tổng số tham số MLP đủ điều kiện mỗi nhánh. Text-first 15%, H=4, 128 ảnh calibration mỗi nhánh, tối đa 512 ảnh gate × 4 lượt, 256 ảnh lịch sử với hai phép chiếu. Giữ nguyên ngưỡng gate |
 

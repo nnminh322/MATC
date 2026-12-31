@@ -207,6 +207,11 @@ class Policy:
         finally:
             self.mode = old
 
+    def penalty(self, temp):
+        if self.mode == "eval" and temp == 0.0:
+            return getattr(self.a, "eval_repetition_penalty", 1.0)
+        return 1.0
+
     def _sample(self, rows, temp):
         self.model.eval()
         if self.engine is not None:
@@ -226,7 +231,7 @@ class Policy:
                     if temp
                     else {"temperature": None, "top_p": None, "top_k": None}
                 ),
-                repetition_penalty=1.0,
+                repetition_penalty=self.penalty(temp),
                 use_cache=True,
                 pad_token_id=self.pad,
                 logits_to_keep=1,
@@ -304,8 +309,23 @@ class Policy:
         order = range(len(rows))
         if getattr(self.a, "bucket", False):
             order = sorted(order, key=lambda j: len(answers[j]))
-        for start in range(0, len(rows), self.a.micro_batch):
-            idx = list(order[start : start + self.a.micro_batch])
+        # Peak activations depend on padded prompt AND completion lengths.
+        # Never drop a sequence. A long singleton is processed intact.
+        cap = getattr(self.a, "micro_tokens", None)
+        start = 0
+        while start < len(order):
+            idx = []
+            longest_q = longest_a = 0
+            for j in order[start : start + self.a.micro_batch]:
+                if cap:
+                    longest_q = max(
+                        longest_q, self.encoded(rows[j])["input_ids"].shape[1]
+                    )
+                    longest_a = max(longest_a, len(answers[j]))
+                    if idx and (longest_q + longest_a) * (len(idx) + 1) > cap:
+                        break
+                idx.append(j)
+            start += len(idx)
             local = [answers[j] for j in idx]
             y = pad_sequence(local, batch_first=True, padding_value=self.pad)
             lengths = torch.tensor([len(x) for x in local], device=y.device)

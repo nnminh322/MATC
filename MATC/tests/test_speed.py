@@ -110,6 +110,8 @@ def test_decode_synchronizes_and_restores_order():
         [2],
         0.8,
         2048,
+        1.0,
+        True,
     )
     for val in [1, 2]:
         assert (
@@ -255,3 +257,57 @@ def test_engine_resume_isolation(tmp_path):
     a.engine = "hf"
     with pytest.raises(SystemExit, match="engine"):
         configure(a, "device", "revision")
+
+
+def test_rtx_schedule_and_sampling():
+    from run import schedule
+    from scripts.v7.data import SEQUENCES
+
+    a = arguments(["speed", "--engine", "vllm", "--rtx96"])
+    assert [schedule(a, 900, t) for t in SEQUENCES["mrcl"]] == [300, 400, 400, 400, 400]
+    assert (a.batch, a.group, a.max_new_tokens, a.lr, a.eval_limit) == (
+        32,
+        8,
+        2048,
+        5e-6,
+        0,
+    )
+    assert (a.micro_tokens, a.kv_gib, a.gen_batch, a.micro_batch) == (8192, 18, 96, 8)
+    p = tiny(True)
+    p.a = a
+    assert p.penalty(0.8) == p.penalty(0.0) == 1.0
+    p.mode = "eval"
+    assert p.penalty(0.0) == 1.05 and p.penalty(0.5) == 1.0
+    with pytest.raises(SystemExit):
+        arguments(["speed", "--engine", "vllm", "--rtx96", "--steps", "42"])
+
+
+def test_padded_token_budget_preserves_long_answers_and_order():
+    p = tiny(True)
+    p.a.micro_tokens = 26
+    p.a.micro_batch = 8
+    rows = [{"id": i} for i in range(5)]
+    answers = [torch.ones(n, dtype=torch.long) for n in [4, 2, 30, 5, 1]]
+    seen = []
+    for idx, inp, y, mask in p.chunks(rows, answers):
+        seen += idx
+        assert len(idx) == 1 or len(idx) * (inp["input_ids"].size(1) + y.size(1)) <= 26
+        assert mask.sum(1).tolist() == [len(answers[i]) for i in idx]
+    assert seen == [4, 1, 0, 3, 2]
+
+
+def test_usage_stats_and_paired_gate():
+    from scripts.v7 import parallel
+    from scripts.v7.utilization import Monitor
+
+    m = Monitor.__new__(Monitor)
+    m.samples = [("rollout", 94, 74, 54), ("update", 86, 81, 34)]
+    stats = m.stats()
+    assert stats["gpu_busy_pct"] == 90 and stats["device_peak_sampled_gib"] == 81
+    assert not m.stats()
+    p = NS(a=NS(rtx96=True), tokens=0, completions=0, truncated=0)
+    p.sample = lambda rows, temp: (
+        None,
+        torch.tensor(rows, dtype=torch.float32)[:, None],
+    )
+    assert parallel.gate_scores(p, [2, 1, 3], 4, 42) == [2, 1, 3]

@@ -98,9 +98,15 @@ def benchmark(p, tr, schedule):
             torch.manual_seed(a.seed + i + dp.rank() * 10000000)
             prompts = [fit[(i * a.batch + j) % len(fit)] for j in range(a.batch)]
             before = p.tokens
+            meter = getattr(p, "monitor", None)
+            if meter:
+                meter.stats()
+                meter.phase = "rollout"
             start = stamp()
             batch, _ = dp.fit_batch(p, prompts)
             generated = stamp()
+            if meter:
+                meter.phase = "update"
             p.backward(batch)
             backward = stamp()
             opt.step()
@@ -125,6 +131,9 @@ def benchmark(p, tr, schedule):
                 "trainer_peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2),
                 "device_used_end_gib": round((total - free) / 2**30, 2),
             }
+            if meter:
+                meter.phase = "other"
+                record.update(meter.stats())
             print(json.dumps(record), flush=True)
             del batch
             if i == 0 and p.engine:

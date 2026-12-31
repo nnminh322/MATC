@@ -83,8 +83,11 @@ class Rollouts:
         width = config.text_config.hidden_size * (
             1 + len(config.vision_config.deepstack_visual_indexes)
         )
+        self.block_size = min(128, a.gen_batch) if a.rtx96 else 32
         self.buffer = torch.empty(
-            (32 * a.image_tokens, width), device=policy.device, dtype=torch.bfloat16
+            (self.block_size * a.image_tokens, width),
+            device=policy.device,
+            dtype=torch.bfloat16,
         )
         self.params = {
             k: v
@@ -171,7 +174,9 @@ class Rollouts:
         result = []
         # manual_seed in learn/calibrate/gate controls requests, also after resume.
         seed = int(torch.randint(2**60, (), dtype=torch.int64))
-        for block in requests(rows, temp):
+        for index, block in enumerate(
+            requests(rows, temp, getattr(self, "block_size", 32))
+        ):
             records = []
             offset = 0
             for pos in range(0, len(block), 4):
@@ -202,6 +207,8 @@ class Rollouts:
                     eos,
                     temp,
                     p.a.max_new_tokens,
+                    p.penalty(temp),
+                    index == 0,
                 )
             )
             for tokens in data:
@@ -232,11 +239,14 @@ def sync(model, params):
 
 
 def decode(llm, params, buf, request, sampling):
-    records, end, token, forbidden, eos, temp, cap = request
-    llm.apply_model(lambda model: sync(model, params))
-    if not llm.reset_prefix_cache():
-        raise RuntimeError("Failed to flush KV after synchronizing policy")
-    llm.llm_engine.reset_encoder_cache()
+    records, end, token, forbidden, eos, temp, cap, penalty, refresh = request
+    # The parent is blocked for this entire generate() call. A new call (including
+    # a different trial or a restore) always reloads weights and invalidates caches.
+    if refresh:
+        llm.apply_model(lambda model: sync(model, params))
+        if not llm.reset_prefix_cache():
+            raise RuntimeError("Failed to flush KV after synchronizing policy")
+        llm.llm_engine.reset_encoder_cache()
     # vLLM's offline multimodal input parser expects CPU feature tensors.
     features = buf[:end].cpu()
     prompts, settings = [], []
@@ -261,7 +271,7 @@ def decode(llm, params, buf, request, sampling):
                 temperature=temp,
                 top_p=1.0,
                 top_k=-1,
-                repetition_penalty=1.0,
+                repetition_penalty=penalty,
                 seed=seed,
                 max_tokens=cap,
                 stop_token_ids=eos,

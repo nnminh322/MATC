@@ -159,9 +159,24 @@ class Run:
         for i in range(start, end):
             torch.manual_seed(seed + i + dp.rank() * 10000000)
             prompts = [fit[(i * a.batch + j) % len(fit)] for j in range(a.batch)]
+            meter = getattr(self.policy, "monitor", None)
+            if meter:
+                meter.stats()
+                meter.phase = "rollout"
+            started = time.monotonic()
             batch, stat = dp.fit_batch(self.policy, prompts)
+            if meter:
+                meter.phase = "update"
+            generated = time.monotonic()
             self.policy.backward(batch)
             norm = opt.step()
+            if meter:
+                meter.phase = "other"
+                stat.update(
+                    meter.stats(),
+                    fit_step_s=round(time.monotonic() - started, 2),
+                    rollout_reward_s=round(generated - started, 2),
+                )
             if i == start or (i + 1) % 10 == 0 or i + 1 == end:
                 self.log(
                     "fit",
@@ -258,13 +273,10 @@ class Run:
                 self.learn(candidate, fit, warm, step, seed)
                 trials[key] = candidate
             answers = {}
-            gate = [r for r in parts["gate"] for _ in range(a.draws)]
             for key, candidate in trials.items():
                 star.apply()
                 candidate.apply()
-                torch.manual_seed(seed + 300000)
-                _, scores = p.sample(gate, 0.5)
-                answers[key] = scores[:, 0].reshape(-1, a.draws).mean(1).tolist()
+                answers[key] = dp.gate_scores(p, parts["gate"], a.draws, seed + 300000)
             winner, info["gate"] = decide(
                 answers["text"],
                 {k: answers[k] for k in proposals},
@@ -473,6 +485,8 @@ def configure(a, device, revision):
         # Older checkpoints predate the optional probes.
         old.setdefault("world_size", 1)
         old.setdefault("engine", "hf")
+        old.setdefault("rtx96", False)
+        old.setdefault("eval_repetition_penalty", 1.0)
         old.setdefault("bucket", False)
         old.setdefault("eager", False)
         old.setdefault("lr", 1e-6)
@@ -493,6 +507,8 @@ def configure(a, device, revision):
 
 
 def train(a, schedule):
+    from .utilization import monitor
+
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise SystemExit(
             "V7 training requires a BF16 CUDA GPU. Use data, check or plan on CPU."
@@ -537,11 +553,12 @@ def train(a, schedule):
                 from .speed import check_decoder
 
                 check_decoder(p, tr[next(iter(tr))]["fit"][:3])
-            if a.command == "speed":
-                from .speed import benchmark
+            with monitor(p):
+                if a.command == "speed":
+                    from .speed import benchmark
 
-                return benchmark(p, tr, schedule)
-            Run(a, p, schedule).execute(tr, te)
+                    return benchmark(p, tr, schedule)
+                Run(a, p, schedule).execute(tr, te)
         finally:
             if p.engine is not None:
                 p.engine.close()

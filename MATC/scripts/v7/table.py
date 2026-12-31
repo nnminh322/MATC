@@ -7,10 +7,14 @@ from pathlib import Path
 from .data import SEQUENCES
 
 PAPER = {
+    "Zero-shot¹": [57.39, 3.31, 35.38, 36.00, 41.60, None, None, 34.74],
+    "Full SFT": [52.12, 5.70, 37.37, 71.75, 34.55, 62.77, 40.30, 50.20],
     "Zero-shot²": [48.73, 20.77, 39.06, 24.75, 38.95, None, None, 34.45],
+    "GRPO\\*": [58.23, 32.72, 62.20, 60.25, 47.35, 58.67, 52.15, 55.06],
     "GRPO": [60.61, 15.26, 56.21, 66.50, 43.70, 59.34, 48.46, 51.85],
+    "Dr.GRPO": [54.84, 11.03, 56.03, 58.75, 42.85, 55.29, 44.70, 50.07],
     "GSPO": [58.40, 43.20, 48.82, 83.25, 46.00, 70.07, 55.93, 61.82],
-    "CPO": [68.93, 73.71, 65.60, 78.50, 49.80, 69.73, 67.32, 67.69],
+    "CPO": [68.93, 73.71, 65.66, 78.50, 49.80, 69.73, 67.32, 67.69],
 }
 KEYS = (
     "benchmark",
@@ -42,6 +46,9 @@ KEYS = (
     "kv_gib",
     "eager",
     "vllm",
+    "micro_tokens",
+    "eval_repetition_penalty",
+    "rtx96",
 )
 METRICS = ["MFT", "MFN", "MTA", "Learn", "Forget", "FM"]
 
@@ -75,6 +82,8 @@ def compare(paths, out=None):
             raise ValueError("Task order mismatch")
         for key, val in {
             "engine": "hf",
+            "eval_repetition_penalty": 1.0,
+            "rtx96": False,
             "bucket": False,
             "eager": False,
             "world_size": 1,
@@ -114,6 +123,9 @@ def compare(paths, out=None):
         "",
         f"{c['engine']} · {c['world_size']} GPU · Steps {settings['retained']} · {c['batch']} × G={c['group']} · LR {c['lr']} · cap {c['max_new_tokens']} · test {c['eval_limit'] or 'all'} · {c['reward']}",
         "",
+        f"Test repetition penalty {c['eval_repetition_penalty']} · {sum(settings['retained'])} retained steps"
+        + (" · reduced 4B budget (paper: 2700)" if c["rtx96"] else ""),
+        "",
         row(header),
         row(["---"] + ["---:"] * (len(header) - 1)),
     ]
@@ -125,12 +137,15 @@ def compare(paths, out=None):
             + [None] * 8
         )
     )
+    ours = None
     for name, g in groups.items():
         last = [
             100 * avg(v["accuracy"][-1][j] for v in g.values())
             for j in range(len(tasks))
         ]
         vals = [avg(v["percent"][k] for v in g.values()) for k in METRICS]
+        if name == "matc":
+            ours = [f"MATC (ours, {sum(settings['retained'])} steps)"] + last + vals[:3]
         opened = avg(
             sum(z["winner"] != "text" for z in v["reports"]) for v in g.values()
         )
@@ -205,14 +220,18 @@ def compare(paths, out=None):
     if c["profile"] == "full" and c["backbone"] == "q3-4b" and c["benchmark"] == "mrcl":
         lines += [
             "",
-            "## Published references only · different trainer and splits",
+            "## MRCL 4B · published references and local MATC",
             "",
             "[CPO Table 2](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/assets/qwen3-vl-4b-mrcl.png)",
             "",
-            row(["Reference"] + tasks + METRICS[:3]),
+            "Reference only. Published RL rows use 2700 steps. Local MATC uses a different trainer and fit split. No paired win/loss against published results.",
+            "",
+            row(["Method"] + tasks + METRICS[:3]),
             row(["---"] + ["---:"] * 8),
         ]
         lines.extend(row([k] + v) for k, v in PAPER.items())
+        if ours:
+            lines.append(row(ours))
     text = "\n".join(lines) + "\n"
     print(text)
     if out:

@@ -115,6 +115,21 @@ def arguments(argv=None):
         ):
             s.add_argument("--" + flag, type=integer)
         s.add_argument("--engine", choices=["hf", "vllm"], default="hf")
+        s.add_argument(
+            "--rtx96",
+            action="store_true",
+            help="MRCL 4B reduced budget: 300/400 steps, 96 concurrent sequences, 18 GiB KV per GPU",
+        )
+        s.add_argument(
+            "--micro-tokens",
+            type=integer,
+            help="Bound padded prompt + answer positions per backward microbatch (never truncate)",
+        )
+        s.add_argument(
+            "--eval-repetition-penalty",
+            type=float,
+            help="Greedy full-test decoding only. MRCL uses 1.05. Older local runs used 1.0",
+        )
         s.add_argument("--kv-gib", type=integer, help="vLLM KV cache per GPU")
         s.add_argument(
             "--eager", action="store_true", help="Disable vLLM graph capture"
@@ -159,6 +174,23 @@ def arguments(argv=None):
     full = a.profile == "full"
     if full and a.benchmark != "mrcl":
         p.error("full is the MRCL protocol. Use --benchmark mrcl")
+    if a.rtx96 and (not full or a.engine != "vllm" or a.steps or a.epochs is not None):
+        p.error("--rtx96 requires MRCL full, vLLM and its own task schedule")
+    if a.eval_repetition_penalty is not None and (
+        not full
+        or not math.isfinite(a.eval_repetition_penalty)
+        or a.eval_repetition_penalty <= 0
+    ):
+        p.error("Use a positive finite --eval-repetition-penalty with full")
+    if a.eval_repetition_penalty is None:
+        a.eval_repetition_penalty = 1.05 if full else 1.0
+    if a.rtx96:
+        a.kv_gib = a.kv_gib or 18
+        a.gen_batch = a.gen_batch or 96
+        a.micro_batch = a.micro_batch or 8
+        a.micro_tokens = a.micro_tokens or 8192
+    if a.micro_tokens:
+        a.bucket = True
     if full and a.eval_limit:
         p.error("full always evaluates the whole test set")
     if a.reward == "mrcl" and not full:
@@ -230,7 +262,7 @@ def arguments(argv=None):
     if a.steps and a.steps < a.h + math.ceil(0.15 * a.steps):
         p.error("Allow enough steps for the text stage and the whole trial")
     if a.command == "train":
-        suffix = "-sample" if a.sample else ""
+        suffix = "-sample" if a.sample else "-rtx96" if a.rtx96 else ""
         if a.diagnostics:
             suffix += "-diag"
         a.output_dir = (
@@ -246,7 +278,9 @@ def schedule(a, n, task=None):
     if getattr(a, "epochs", None):
         return math.ceil(a.epochs * n / a.batch)
     if a.profile == "full" and not a.steps:
-        return 300 if task == "MedBookVQA" else 600
+        if task == "MedBookVQA":
+            return 300
+        return 400 if getattr(a, "rtx96", False) else 600
     return a.steps or max(64, math.ceil(n / a.batch))
 
 
@@ -314,6 +348,9 @@ def plan(a):
         cfg.setdefault("bucket", False)
         cfg.setdefault("eager", False)
         cfg.setdefault("kv_gib", None)
+        cfg.setdefault("eval_repetition_penalty", 1.0)
+        cfg.setdefault("micro_tokens", None)
+        cfg.setdefault("rtx96", False)
         mismatches = [
             k
             for k in (
@@ -329,6 +366,9 @@ def plan(a):
                 "bucket",
                 "eager",
                 "kv_gib",
+                "micro_tokens",
+                "eval_repetition_penalty",
+                "rtx96",
             )
             if cfg[k] != getattr(a, k)
         ]
@@ -351,6 +391,10 @@ def plan(a):
     print(
         f"engine={a.engine} bucket={a.bucket} lr={a.lr:g} reward={a.reward} H={a.h} full test={not a.eval_limit}"
     )
+    if a.rtx96:
+        print(
+            f"Reduced budget: {steps} steps. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions, test penalty {a.eval_repetition_penalty}"
+        )
     print("Projected completions incl. all candidates:", work)
     print(
         f"{count:,} completions x {avg:.1f} mean tokens. Times exclude setup and downloads."

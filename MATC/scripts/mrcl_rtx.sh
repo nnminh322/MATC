@@ -3,7 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export GPUS=${GPUS:-1}
-export OUT=${OUT:-runs/mrcl-vllm-${GPUS}gpu}
 export DATA_DIR=${DATA_DIR:-data}
 export BACKBONE=q3-4b
 if [[ "$GPUS" != 1 && "$GPUS" != 2 ]]; then
@@ -14,9 +13,14 @@ mode=${1:-speed}
 if (( $# )); then shift; fi
 for flag in "$@"; do
     case "$flag" in
+        --rtx96)
+            export OUT=${OUT:-runs/mrcl-rtx96-${GPUS}gpu}
+            export METHODS=${METHODS:-matc}
+            ;;
         --engine*|--data-dir*) echo "Use DATA_DIR and the vLLM backend" >&2; exit 2;;
     esac
 done
+export OUT=${OUT:-runs/mrcl-vllm-${GPUS}gpu}
 case "$mode" in
     speed)
         runner=(python)
