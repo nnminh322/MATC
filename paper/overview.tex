@@ -1,0 +1,40 @@
+\begin{figure*}[t]
+\centering
+\definecolor{ink}{HTML}{1A3345}
+\definecolor{number}{HTML}{A44418}
+\definecolor{mark}{HTML}{006F78}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm,draw=ink,text=ink,font=\sffamily\small,
+  tag/.style={anchor=west,inner sep=0pt},flow/.style={->,>=stealth,line width=.65pt,draw=ink!75},
+  tile/.style={rounded corners=2pt,minimum height=.64cm,inner sep=3pt,align=center}]
+  \node[tag,font=\sffamily\bfseries] at (0,3.62) {One image, two uses};
+  \draw[line width=.8pt] (.16,.48) -- (2.48,.48) -- (1.686,2.922) -- cycle;
+  \draw[draw=number] (.53,.48) arc (0:58:.37);
+  \draw[draw=number] (2.11,.48) arc (180:108:.37);
+  \node[text=number] at (.99,.91) {$58^\circ$};
+  \node[text=number] at (1.79,.91) {$72^\circ$};
+  \fill[fill=mark] (1.686,2.922) circle (3pt);
+  \node at (.16,.19) {$A$};
+  \node at (2.48,.19) {$B$};
+  \node at (1.686,3.22) {$C$};
+  \node[tag,text=number] at (2.95,2.76) {Find the third angle.};
+  \node[tag] at (2.95,2.18) {$180^\circ-\textcolor{number}{58^\circ}-\textcolor{number}{72^\circ}=50^\circ$};
+  \node[tag,text=mark] at (2.95,1.35) {Locate the marked vertex.};
+  \node[tag] at (2.95,.77) {The dot is at $C$.};
+  \draw[draw=ink!25] (7.15,0) -- (7.15,3.84);
+  \node[tag,font=\sffamily\bfseries] at (7.6,3.62) {One checkpoint, three continuations};
+  \node[tile,fill=ink!7,minimum width=2.22cm] (start) at (8.83,1.91) {Adapt text\\Freeze vision};
+  \node[tile,draw=ink!55,minimum width=3.77cm] (t) at (12.53,2.88) {Continue text only};
+  \node[tile,fill=number!10,minimum width=3.77cm] (r) at (12.53,1.91) {Text + raw ticket};
+  \node[tile,fill=mark!10,minimum width=3.77cm] (w) at (12.53,.94) {Text + weighted ticket};
+  \node[tile,draw=ink!55,minimum width=2.37cm] (end) at (16.28,1.91) {Compare on\\held-out images};
+  \draw[flow] (start.east) -- (r.west);
+  \draw[flow] (10.28,1.91) |- (t.west);
+  \draw[flow] (10.28,1.91) |- (w.west);
+  \draw[flow] (r.east) -- (end.west);
+  \draw[draw=ink!75,line width=.65pt] (t.east) -| (14.74,1.91) |- (w.east);
+  \node[font=\sffamily\footnotesize] at (12.53,.2) {All continuations use the same training loss.};
+\end{tikzpicture}}
+\caption{An answer of $50^\circ$ tells us little about whether the model can still locate the dot. After adapting the decoder, MATC selects visual channels twice, once using all tokens equally and once giving more weight to tokens sensitive to image detail. Both selections account for the cost of changing shared features. The model continues training from one of the three trials.}
+\label{fig:overview}
+\end{figure*}

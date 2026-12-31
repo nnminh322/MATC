@@ -1,0 +1,253 @@
+\section{Training and calibration objectives}
+\label{app:objective}
+
+For prompt $m$ we sample $G$ responses from the current policy. We extract the boxed answer and score it with the task verifier, obtaining $a_{ms}\in[0,1]$ for response $s$. The format indicator $f_{ms}$ checks for a \texttt{<think>} block with a closing tag followed by a nonempty boxed answer. The reward and the advantage within a group are
+\begin{equation}
+ r_{ms}=0.9a_{ms}+0.1f_{ms}, \qquad
+ A_{ms}=\frac{r_{ms}-\operatorname{mean}_s r_{ms}}{\operatorname{sd}_s r_{ms}+10^{-6}},
+\end{equation}
+where the standard deviation uses $G-1$ degrees of freedom. A group with identical rewards has zero advantage. A group with no correct answer can still have format variation.
+
+Let $p_{msk}$ be the probability of response token $k$ under the current policy with the sampled prefix, $p^{\rm old}_{msk}$ its probability under the sampling policy, and $p^0_{msk}$ its probability at task entry. The reference stays fixed across the two stages. Define $r^{\pi}_{msk}=p_{msk}/p^{\rm old}_{msk}$ and $b_{msk}=\log p^0_{msk}-\log p_{msk}$. A minibatch $\mathcal B$ contains $N_{\mathcal B}$ valid response tokens, including generated end tokens and excluding padding. We use one on-policy step per batch. At the point of differentiation $r^\pi_{msk}=1$, inside the clipping interval $[0.8,1.3]$. With the denominator of the ratio detached, the loss below has the same gradient as the clipped objective at that point.
+\begin{equation}
+ \mathcal L^q_{\mathcal B} =
+ \frac{1}{N_{\mathcal B}}\sum_{m,s,k} w^q_{msk}
+ \left[-A_{ms}r^\pi_{msk}+0.01\big(\exp(b_{msk})-b_{msk}-1\big)\right].
+ \label{eq:loss}
+\end{equation}
+The sum includes only valid tokens. Training uses $w^\Raw_{msk}=1$. For calibration, let $N_m$ be the number of valid tokens across all $G$ responses for one prompt and set
+\begin{equation}
+ w^\Vis_{msk}
+ =\frac{N_m \min(\delta_{msk},5)}
+ {10^{-8}+\sum_{s',k'}\min(\delta_{ms'k'},5)}.
+\end{equation}
+The sensitivity in \cref{eq:delta} uses the original and spatially averaged tokens after the visual merger. The second pass changes neither the number of visual tokens nor the response prefix. We compute both sets of log probabilities without tracking gradients. When all sensitivities vanish, the prompt contributes zero to the weighted estimate. We backpropagate the ordinary and weighted losses separately on the original inputs. The weighted gradient includes the divergence penalty and is used only to evaluate a step proposed by the ordinary gradient.
+
+\section{Local analysis of calibration}
+\label{app:analysis}
+
+\paragraph{Dependence on the question.}
+For a fixed image, flatten the token matrix so its Jacobian $D_i$ acts on a vector. Assume differentiability of expected reward with respect to these tokens at the checkpoint. The verifier itself may be discrete since the gradient acts on the response distribution. The chain rule gives $\nabla_{v_i}J_\ell=D_i^\top e_\ell$. Holding $v$ and the projector fixed and subtracting this expression at two decoder states gives \cref{eq:change}. For an earlier question on the same image, write $e_{\rm old}$ for its gradient with respect to the tokens. If $D_i u_i$ is orthogonal to $e_\ell$, the change on the earlier question satisfies
+\begin{equation}
+ |e_{\rm old}^{\top}D_i u_i|
+ \le \|P_{e_\ell^\perp}e_{\rm old}\|_2\,\|D_i u_i\|_2 .
+\end{equation}
+Here $P_{e_\ell^\perp}$ projects onto the subspace perpendicular to $e_\ell$ and is the identity for $e_\ell=0$. This follows by dropping the component parallel to $e_\ell$ and applying Cauchy--Schwarz. The bound is attained for a reachable displacement parallel to the projected vector. Thus two questions that depend on the same direction give a different prediction from two questions that use distinct directions. The normalized feature cost in \cref{eq:cost} is a proxy for movement and does not evaluate this bound.
+
+\paragraph{Accumulation of noisy steps.}
+Let $g_1,\ldots,g_n$ be independent estimates of a scalar loss gradient with common mean $\mu$ and variance $\sigma^2$ and $\mu^2+\sigma^2>0$. With constant normalization, $U_n=-\eta\sum_jg_j/\sqrt{\mu^2+\sigma^2}$. Consequently
+\begin{equation}
+ \E[-\mu U_n]=n\eta|\mu|\sqrt{\rho},\qquad
+ (\E U_n)^2=n^2\eta^2\rho,\qquad
+ \operatorname{Var}(U_n)=n\eta^2(1-\rho).
+\end{equation}
+Adding the last two quantities yields \cref{eq:drift}. This model fixes the gradient distribution and omits momentum, the numerical stabilizer and parameter rounding. Correlated samples add covariance terms. Even under these assumptions, displacement along a direction in the kernel of $D_i$ need not change the image representation to first order.
+
+\paragraph{Expected gain on a fixed channel.}
+For a minibatch $B$ write $g_{i,B}^q=\nabla_i\mathcal L_B^q$. The proposed displacement of each coordinate at the first step of Adam with zero moments and no weight decay is
+\begin{equation}
+ u_{ik,B}=-10^{-6}\frac{g^\Raw_{ik,B}}{|g^\Raw_{ik,B}|+10^{-8}}.
+ \label{eq:adam}
+\end{equation}
+We average these displacements over batches within each half after applying the nonlinear map. Let $B'$ be independent of $B$ with the same sampling law. For a channel fixed independently of these draws, linearity and independence imply
+\begin{equation}
+ \E S_i^q
+ =-\frac{1}{c_i}\langle\E g_{i,B'}^q,\E u_{i,B}\rangle
+ =-\frac{1}{c_i}\E\langle g_{i,B'}^q,u_{i,B}\rangle .
+\end{equation}
+The same identity holds for the average of the two directions when both halves have this law. If batches are drawn without replacement from a fixed pool, the exact factorization need not hold conditional on that pool.
+
+For a frozen validation batch, hold prefixes, old probabilities, advantages and token weights fixed. If the gradient of this surrogate is $K_i$-Lipschitz along the step, the absolute error of the first-order loss decrease per weight is at most $K_i\|u_{i,B}\|^2/(2c_i)$ by Taylor's inequality. This concerns one step before parameter rounding. It gives no bound on the accuracy of the highest-scoring ticket after multiple policy updates.
+
+\section{Estimating and applying historical sensitivity}
+\label{app:history}
+
+\paragraph{Policy sensitivity.}
+At the retained checkpoint of task $t$, sample a new response $y$ for each history image and question from the fitting pool. For each eligible coordinate $\theta_{ik}$ we estimate
+\begin{equation}
+ F^\pi_{t,ik}=\E_{I,x,y}\left[
+       \left(\partial_{\theta_{ik}}\log\pi_\theta(y\mid I,x)\right)^2\right].
+\end{equation}
+Each derivative sums the log probabilities over the sequence before squaring. We include channels frozen during training. This retains evidence about weights that the next task may select. A diagonal approximation omits interactions between coordinates.
+
+\paragraph{Visual sensitivity.}
+An image with $m$ projected tokens $z_j$ contributes a normalized representation $\widetilde Z$ with rows
+\begin{equation}
+ \widetilde z_j=\frac{z_j}{\sqrt m\sqrt{\|z_j\|_2^2+10^{-12}}}.
+ \qquad
+ F^Z_{t,i}=\frac{1}{c_i}\E_I\|\partial_{v_i}\widetilde Z_v(I)\|_F^2 .
+\end{equation}
+For the second quantity, flatten $\widetilde Z$ and let $D=\partial_{v_i}\widetilde Z$. A vector $\xi$ of independent uniform signs has $\E \xi\xi^\top=\mathrm{Id}$. It follows that $\E_\xi\|D^\top\xi\|_2^2=\operatorname{tr}(D^\top D)$. One backward pass through the visual encoder and fixed merger computes this estimate for every visual channel by differentiating $\xi^\top\widetilde Z$. We average over images and probes. A single scalar per channel treats directions within the channel as equally sensitive. In particular it discards cancellation between different coordinate changes.
+
+\paragraph{Accumulation.}
+Normalize each task's policy estimates separately in each branch by their mean over eligible coordinates. Normalize visual estimates by the mean weighted by $c_i$. A zero mean gives zero contribution. Denote the resulting estimates by $\widehat F$. At the start of task $t$ the stored quantities are
+\begin{equation}
+ \Omega^\pi_{ik}=\sum_{s<t}\widehat F^\pi_{s,ik},\qquad
+ \Omega^Z_i=0.5\widehat F^Z_{0,i}+\sum_{s<t}\widehat F^Z_{s,i}.
+\end{equation}
+The sums start at task one. The extra term uses the pretrained encoder on the first fitting pool before any update. It cannot characterize the full pretraining distribution. History grows with the number of eligible parameters and channels, independently of the number of tasks. No earlier image or response is needed for the next task.
+
+\paragraph{Ranking.}
+The squared step in \cref{eq:cost} averages $u_{ik,B}^2$ over all calibration batches. Within each branch and scoring rule, let $m_+$ return the median of strictly positive entries. For $S_i^q>0$ we sort by
+\begin{equation}
+ R_i^q = S_i^q/m_+(S^q) - C_i/m_+(C).
+\end{equation}
+When costs vanish we omit their term. We require positive gain before subtraction and allow negative ranks. Each layer receives a share of the branch budget proportional to its eligible weight count. We round to whole channels and cap by the remaining budget. Ties follow channel order. A phase with no within-prompt contrast in answer scores or no positive gain returns an empty ticket. Format variation alone cannot qualify a phase.
+
+\section{Training schedule and sparse updates}
+\label{app:schedule}
+
+The fitting pool, the two calibration pools and the gate pool contain distinct image clusters. No gate score is available when a ticket is proposed. \Cref{alg:task} describes one task with $N$ retained steps and trial length $H=4$. The task-entry policy is the reference for every loss in the algorithm.
+
+\begin{algorithm}[ht]
+\caption{MATC on one task}
+\label{alg:task}
+\begin{algorithmic}[1]
+\STATE Select text ticket $L$ by raw gain and historical cost on the text calibration pool.
+\STATE Set $T_0=\lceil 0.15N\rceil$ if $L$ is nonempty and $T_0=0$ otherwise.
+\STATE Train $L$ for $T_0$ steps on the fitting pool and save the resulting checkpoint.
+\STATE Select raw and weighted visual tickets on the vision calibration pool at this checkpoint.
+\STATE Discard empty and duplicate tickets to obtain the candidate set $\mathcal V$.
+\IF{$\mathcal V$ is empty or the gate pool is too small}
+  \STATE Continue $L$ for $N-T_0$ steps with fresh optimizer moments.
+\ELSE
+  \FOR{each $V'\in\mathcal V\cup\{\varnothing\}$}
+    \STATE Restore the saved checkpoint, reset moments and train $L\cup V'$ for $H$ steps.
+    \STATE Save the resulting weights and optimizer state.
+  \ENDFOR
+  \STATE Compare all saved continuations with text alone on the gate pool using \cref{eq:gate}.
+  \STATE Resume the selected continuation for $N-T_0-H$ steps with its own optimizer state.
+\ENDIF
+\STATE Accumulate the two sensitivity estimates on the fitting pool and release the task data.
+\end{algorithmic}
+\end{algorithm}
+
+With an empty text ticket, the text reference remains fixed. If both tickets are empty the weights stay unchanged. A missing gate pool permits skipping visual calibration entirely. A visual candidate that fails the gate contributes no weights or optimizer moments to the retained model. Comparing $M$ candidates adds $MH\le8$ training steps beyond the retained trajectory. This count excludes calibration, sampling for evaluation, sensitivity estimation and the additional passes for visual weighting.
+
+For a gated feed-forward layer we select the corresponding rows of the gate and up projections and column of the down projection, with channel-specific input biases when present. The shared output bias stays frozen. Gradients may be computed on dense tensors. Only selected slices have FP32 master weights and AdamW moments. The optimizer uses \cref{eq:adam} at its first step, with subsequent moments updated at rates $0.9$ and $0.999$. Only the selected entries are written back to the BF16 model. We record the fraction whose BF16 values actually change, since a nonzero step on a master weight can disappear after rounding.
+
+\section{Evidence required by the paired test}
+\label{app:gate}
+
+\begin{proof}[Proof of \cref{prop:gate}]
+Condition on all fitted continuations, the candidate count and the gate sample size fixed before evaluation. Assume the evaluation draws, including generation randomness, are independent across image clusters. Dependence between candidates on the same image is allowed. For a candidate with $\E d_b\le0$, every $\beta$ in \cref{eq:gate} gives $1+\beta d_b\ge0$ and $\E(1+\beta d_b)\le1$. Thus
+\begin{equation}
+ \E[E]=\tfrac14\sum_{\beta}\prod_b(1+\beta\E d_b)\le1,
+ \qquad
+ \Pr(E\ge M/0.05)\le 0.05/M .
+\end{equation}
+For $M>0$, summing over at most $M$ null candidates proves the result. The observed margin and tie rule only restrict the set of eligible choices. At $M=0$ no visual candidate is retained.
+\end{proof}
+
+The bound applies to one task. It makes no simultaneous claim across a sequence of tasks or after revisiting a held-out pool. In particular, the margin on the sample mean is not a confidence bound on a population improvement of $0.5$ percentage points. Among qualifying candidates within $0.005$ of the best observed mean, we minimize $\sum_{i\in V'}c_i C_i$ for visual ticket $V'$. Remaining ties favor higher mean gain and then the raw ticket.
+
+\paragraph{A finite number of responses limits detection.}
+With $r$ binary answers per image per continuation, write $d_b=j_b/r$ for an integer $j_b$ between $-r$ and $r$. The net number of additional correct responses is $s=\sum_b j_b$. For $x=\beta/r$, convexity of $a\mapsto(1+x)^a$ places its graph above the extension of the secant through $a=0,1$ outside that interval. Thus $1+j_b x\le(1+x)^{j_b}$ for every integer $j_b$, including negative values. Multiplication gives
+\begin{equation}
+ E\le \tfrac14\sum_{\beta}(1+\beta/r)^s .
+ \label{eq:resolution}
+\end{equation}
+For $0\le s\le n$ equality is possible with one extra correct answer on each of $s$ distinct images and ties elsewhere. Concentrating wins on fewer images or offsetting wins with losses can require more evidence. \Cref{tab:resolution} gives the smallest attainable net gains satisfying both thresholds. For partial-credit verifiers the integer argument need not apply. The arithmetic and geometric mean inequality still gives $E\le\frac14\sum_\beta(1+\beta\bar d)^n$, where $\bar d$ is the mean paired difference.
+
+\begin{table}[ht]
+\centering
+\caption{Minimum net improvement that can pass the gate with binary scores. These are exact best-case requirements derived from \cref{eq:resolution}, independent of any benchmark run.}
+\label{tab:resolution}
+\begin{tabular}{rrrrr}
+\toprule
+Images & Draws per image & Candidates & Extra correct answers & Gain (percentage points)\\
+\midrule
+128 & 2 & 1 & 10 of 256 & 3.91\\
+128 & 2 & 2 & 12 of 256 & 4.69\\
+512 & 4 & 1 & 18 of 2,048 & 0.88\\
+512 & 4 & 2 & 21 of 2,048 & 1.03\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Diagnostic experiments}
+\label{app:pilot}
+
+\paragraph{Shared starting point.}
+For each transition in \cref{sec:experiments}, the proposed pilot uses Qwen2.5-VL-3B-Instruct \citep{bai2025qwen25vl} and three paired seeds. Each seed trains the full model for 128 steps on the earlier task, estimates historical sensitivities and copies the same checkpoint for all alternatives. The new task has 64 retained steps. With a nonempty text ticket the decoder trains for ten steps before visual calibration, the trials end at step 14 and the chosen continuation trains for another 50 steps. These diagnostic runs use the main sampling configuration in \cref{tab:profiles}. The smaller engineering run in the table is separate.
+
+\paragraph{Partitions.}
+Before training, the evaluator sets aside two disjoint sets $O_A,O_B$ of 128 old image clusters each. On the new task, we reserve 128 clusters per calibration phase, 512 for the gate, 64 for constructing candidate tickets, 128 for scoring them independently and two sets $E_A,E_B$ of 128 for measuring learning. This requires 1,216 clusters outside the fitting pool. If fewer images are available, we reduce the gate pool first to preserve at least 256 fitting clusters. Below 128 gate images, only comparisons before the gate remain possible. The evaluator averages four fresh responses per cluster. Neither old scores nor diagnostic outcomes influence training.
+
+\paragraph{E1. Matching learning gains.}
+The branch comparison uses equal numbers of active parameters and raw gain without historical penalties. Controls include random tickets matched by layer, a joint ticket at the same total budget and a separate projector-only run. We evaluate steps 4, 10, 16, 32, 48 and 64. For target gains of 1, 2 and 4 percentage points, we select the nearest checkpoint within 0.5 points on $E_A$, breaking ties in favor of the earlier step. The primary comparison uses the highest target reached by both branches. We require positive learning and a confirmed match on $E_B$ before interpreting forgetting on $O_B$. We exchange the two partitions as a sensitivity check and report the full trajectories and fraction of comparisons that could be matched.
+
+We measure the mean squared change in $\widetilde Z$ on earlier and current images. For images with multiple questions, annotations fixed before observing outcomes determine which questions require the same detail. For a jointly trained model, we also evaluate all four combinations of the original and adapted encoders and decoders. These swaps measure sensitivity to checkpoint components. They cannot reconstruct how the model would have trained with a different component frozen.
+
+\paragraph{E2. Holding the partner fixed.}
+On the construction split we rank channels within each branch by gradient norm divided by the square root of their parameter count. Seven eighths of the branch budget form a common core. For the remaining eighth, we compare the original channels with four replacements of similar size and depth, including at least two from the lower half of the ranking. Channel indices stay fixed across checkpoints and paired seeds. Each checkpoint requires 25 joint trials and ten single-branch trials with fresh optimizers. At the later checkpoint all trials inherit the same ten steps of decoder adaptation. Changing the text ticket affects only subsequent updates.
+
+Let $a_{ij}$ denote accuracy after four steps with visual choice $i$ and text choice $j$ at a fixed starting checkpoint. The empty index freezes that branch. The two marginal benefits are
+\begin{equation}
+ B_{V,i\mid j}=a_{ij}-a_{\varnothing j},\qquad
+ B_{L,j\mid i}=a_{ij}-a_{i\varnothing}.
+\end{equation}
+For each partner we compute Spearman correlation between the independently scored alternatives and their measured marginal benefits. The primary comparison is the difference between vision and text at entry, averaged over partners. We also report the individual correlations and mark comparisons with tied or unstable outcomes across evaluation halves as unresolved. We count a choice from the bottom half of the initial ranking as a miss when, after text adaptation, it has positive marginal benefit and beats the initial top choice by at least one percentage point with the same partner on both evaluation halves.
+
+A common scale factor can change competition between branches but cannot reorder channels within a branch. We compare pooled ranking with separate budgets and layer normalization. To measure sampling noise, we use nested groups of 4, 8 and 16 rollouts and independent repeats. We measure gradient norms at the decoder input, merger and encoder, agreement between repeated gradients and rank stability.
+
+Shuffling weights within each response tests whether the location of sensitive tokens matters. We measure the share of sensitivity in the top tenth of tokens, the frequency of zero sensitivity and the dependence on response length. To isolate the effect of rescoring, we compare two tickets that both start training after text adaptation. One was chosen at task entry and the other at the delayed checkpoint.
+
+\paragraph{E3. Measuring the cost of a ranking error.}
+For a fixed partner, let $b$ be the choice preferred by the initial ranking. Let $L_m$ and $F_m$ denote Learn and Forget of candidate $m$ in fractions. Among the five choices $\mathcal M$ measure how much more the model could have learned at similar forgetting, and how much less it could have forgotten at similar learning.
+\begin{equation}
+ R_L=\max_{m\in\mathcal M:\, F_m\le F_b+0.005}(L_m-L_b),\qquad
+ R_F=\max_{m\in\mathcal M:\, L_m\ge L_b-0.005}(F_b-F_m).
+\end{equation}
+We select alternatives on two seeds and the first evaluation halves, then check both feasibility and effect on the remaining seed and the second halves. We rotate the omitted seed and exchange halves, retaining negative validation differences and failed matches in the report. Predictors of forgetting include step norm, policy sensitivity alone, visual sensitivity alone and both together. A separate run disables the visual cost during selection. Simulated gates over the five alternatives hold the text partner fixed and serve only to diagnose missed opportunities.
+
+For longer runs, we prespecify a two-by-two subset containing the original choice and one sampled replacement per branch. We continue these four pairings, both proposed tickets when available, text alone and raw recalibration through step 64, merging identical trajectories. Comparing gains at steps 14 and 64 reveals late improvements or reversals. Training a rejected candidate for evaluation cannot change the original decision.
+
+\paragraph{Uncertainty.}
+We resample image clusters jointly across methods and checkpoints, repeating the selection of comparison candidates within each resample. We analyze the two transitions separately. For a prespecified comparison, two-sided 97.5\% intervals on each of the two differences give at least 95\% joint coverage if each interval attains its nominal coverage. A match requires the interval for the learning difference to lie within $[-0.005,0.005]$. An improvement requires at least one percentage point more learning or less forgetting, with at most half a point of deterioration on the other measure, using the unfavorable interval endpoints. Image resampling conditions on the fitted runs, so we report seed variation separately. With a paired standard deviation of 0.1 and 128 clusters, even a nominal 95\% normal interval has a half-width of about 1.73 points. The pilot may therefore be unable to establish equivalence.
+
+\section{Sequence evaluation and implementation}
+\label{app:protocol}
+
+\begin{table}[ht]
+\centering
+\caption{Training limits for the seven-task sequence and the smaller engineering run. The diagnostic pilot in \cref{app:pilot} uses its own model size, data partitions and step counts.}
+\label{tab:profiles}
+\begin{tabular}{lrr}
+\toprule
+Setting & Main sequence & Engineering run\\
+\midrule
+Qwen2.5-VL-Instruct & 7B & 3B\\
+Prompts per step & 16 & 8\\
+Responses per prompt during training & 8 & 4\\
+Maximum response tokens & 1,024 & 256\\
+Maximum visual tokens & 512 & 256\\
+Calibration images per branch & 128 & 32\\
+Maximum gate images & 512 & 128\\
+Evaluation draws per gate image & 4 & 2\\
+History images per task, up to & 256 & 16\\
+Random probes per history image & 2 & 1\\
+Test prompts per task & All & Up to 128\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Data and budgets.}
+We use five paired seeds. Image hashes exclude test images from training and assign duplicate training images to their earliest task. Hashes can miss re-encoded copies, so the pilot also groups variants by source identifier where available. Selection uses one prompt per cluster. Fitting may use several. We document reconstructed splits and use a smaller prompt batch than the original benchmark \citep{lai2026rft}.
+
+For $n_{\rm fit}$ fitting prompts we retain $N=\max(64,\lceil n_{\rm fit}/16\rceil)$ steps on the main sequence. The engineering run uses 64 steps. We sample at temperature 1 during training and 0.5 during evaluation, with one response per test prompt for sequence scores. The main calibration pool gives four batches per half. We allocate gate images only after reserving 256 fitting images and skip the gate below 128 gate images. The controls share prompts and verifiers. We compare under equal retained steps and at equal total compute, counting all generated tokens, discarded trials, history estimation and visual weighting. We record peak memory, GPU hours, actual trainable counts and the fraction of tasks retaining a visual ticket.
+
+\paragraph{Comparisons.}
+Sequential GRPO trains the full model. RIF-RFT filters prompts by positive mean rollout reward without supplying the target in the prompt. Filtering by correctness alone reveals how often formatting admits a prompt. The RaPO adaptation uses the retention reward and cross-task normalization of \citet{lou2026rapo}. The sparse comparisons preserve the same text checkpoint whenever calibration is delayed. For a further check on selection, we adapt Model-Dowser \citep{hwang2026dowser} to rank channels by importance and compare with a variant of VNG-CT \citep{xue2026vng} that scales visual gradients by the sensitivity of a sampled response to removing the image. These comparisons concern the adapted selection rules.
+
+For MRCL we reset the model and history and retain the calibration rule and budgets. The tasks are MedBookVQA, Navigation, We-Math2.0, Puzzle and FinMME, in order. We allow partial credit where specified.
+
+\paragraph{Sequence metrics.}
+Let $A_{tj}$ be answer accuracy on task $j$ after training through task $t$, with $t=0$ denoting the pretrained model. For $T$ tasks, the sequence metrics are
+\begin{align}
+ \mathrm{AvgAcc}&=\frac1T\sum_{j=1}^T A_{Tj}, &
+ \mathrm{FM}&=\frac1T\sum_{j=1}^T\left(A_{Tj}-\max_{j\le i\le T}A_{ij}\right),\\
+ \mathrm{Learn}&=\frac1T\sum_{j=1}^T(A_{jj}-A_{j-1,j}), &
+ \mathrm{Forget}&=\frac1{T-1}\sum_{j=1}^{T-1}(A_{jj}-A_{Tj}).
+\end{align}
+FM compares final accuracy with peak accuracy, so zero is optimal. Positive Forget indicates a decline since task completion. The full matrix reveals which tasks account for each loss.
