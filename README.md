@@ -6,6 +6,31 @@ MATC chọn các kênh MLP để cập nhật khi học liên tục trên mô h�
 
 [Script chính](MATC/run.py) · [Cấu hình và giao thức V7](MATC/README.md) · [Phiên bản dữ liệu](MATC/scripts/v7/icml7.json) · [Bài ICML 2026](https://proceedings.mlr.press/v306/lai26h.html)
 
+## Chạy chẩn đoán hai research gap
+
+Sau khi cài môi trường ở mục 1–2, chạy thử GQA → Geometry3K với một GPU. Nếu server đã có repo, cập nhật bằng `git pull --ff-only origin main` trên nhánh `main` rồi vào thư mục chứa `run.py`.
+
+```bash
+python run.py plan --benchmark p1 --backbone 3b --profile fast --diagnostics
+python run.py train --download --benchmark p1 --backbone 3b --profile fast --method matc --seed 42 --diagnostics
+python run.py report runs/p1-3b-matc-fast-s42-diag
+```
+
+Để so sánh ba phương pháp trên cả bảy task, chạy tuần tự sau khi đã tải dữ liệu ở mục 4. Có thể dùng bước này thay cho các lượt không bật đo ở mục 5.
+
+```bash
+for method in text recal matc; do
+  python run.py train --benchmark icml7 --backbone 7b --profile fast \
+    --method "$method" --seed 42 --diagnostics || break
+  python run.py report "runs/icml7-7b-$method-fast-s42-diag"
+done
+```
+
+- **Gap 1 · Modality mismatch.** Xem `D_z` trên ảnh cũ cùng mức đổi điểm từng task. So `text`, `recal` và `matc` ở mức Learn tương đương. Hai cột `pi alone` và `z alone` cho biết từng nguồn lịch sử làm thay đổi đề cử ra sao khi xếp lại cùng các kênh.
+- **Gap 2 · Rollout calibration blind spot.** Đọc `0/G`, `mixed` và `D_img` trước và sau Text-First. Khi không mở Vision, kiểm tra lần lượt tương phản đáp án, tỷ lệ trọng số thực sự đổi trong BF16 và chênh lệch điểm của từng ứng viên trên `gate` và `audit`.
+- `--diagnostics` mặc định tắt. Thư mục mặc định khi bật có đuôi `-diag`. Dùng lại đúng cờ và cấu hình khi thêm `--resume`. `--diag-images 16` tự bật đo và giới hạn mỗi nhóm ở 16 ảnh. Chọn `--output-dir` mới khi đổi giới hạn.
+- `run.py report` chạy trên CPU, đọc các task đã hoàn tất từ `results.json`. Trong khi chạy, xem sự kiện `text_probe`, `trial_audit` và `diagnostics` trong `events.jsonl`. [Cách tính, chi phí và giới hạn](MATC/README.md#diagnostics) giúp phân biệt phép đo nhanh với các thí nghiệm đầy đủ trong [proposal V7](proposal_v7.md).
+
 ## 1. Chuẩn bị server và clone
 
 Dùng Bash trên Linux, Git, curl, Python 3.11 hoặc 3.12 có `venv` và một GPU NVIDIA hỗ trợ BF16. Ví dụ dưới đây dùng Python 3.11. Với 7B nên dự trù 96–128 GB RAM hệ thống và khoảng 150 GB SSD trống cho dữ liệu, model và một lượt chạy. Nếu giữ cả ba lượt để so sánh, nên có khoảng 220 GB trống.

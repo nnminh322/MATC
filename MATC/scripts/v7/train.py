@@ -8,6 +8,7 @@ from statistics import mean
 
 import torch
 
+from . import diagnostics as diag
 from .data import catalog, read_data, write_json
 from .policy import Policy
 from .tickets import (
@@ -18,6 +19,7 @@ from .tickets import (
     decide,
     groups,
     new_history,
+    parameters,
     update_history,
 )
 
@@ -185,9 +187,24 @@ class Run:
         info["warm"] = warm
         self.log("text_ticket", **info["text_cal"])
         opt = SparseAdam(p.model, self.gs, lm)
+        if a.diagnostics:
+            diagnostics = info["diagnostics"] = {"trials": {}}
+            panel = parts["vision"][: a.diag_images]
+            with diag.observe(p, diagnostics):
+                diagnostics["before_text"] = diag.text_probe(p, panel, seed + 500000)
         self.learn(opt, fit, 0, warm, seed)
         prior = opt.master()
         del opt
+        if a.diagnostics:
+            with diag.observe(p, diagnostics):
+                diagnostics["after_text"] = diag.text_probe(p, panel, seed + 500000)
+            self.log(
+                "text_probe",
+                task=name,
+                warm=warm,
+                before=diagnostics["before_text"],
+                after=diagnostics["after_text"],
+            )
         proposals = {}
         if a.method != "text" and parts["gate"]:
             torch.manual_seed(seed + 200000)
@@ -225,8 +242,38 @@ class Run:
                 _, scores = p.sample(gate, 0.5)
                 answers[key] = scores[:, 0].reshape(-1, a.draws).mean(1).tolist()
             winner, info["gate"] = decide(
-                answers.pop("text"), answers, {k: r for k, (_, r) in proposals.items()}
+                answers["text"],
+                {k: answers[k] for k in proposals},
+                {k: r for k, (_, r) in proposals.items()},
             )
+            if a.diagnostics:
+                # The actual decision is locked. No diagnostic value enters decide() or Adam.
+                audit = diag.audit_panel(parts, a, warm, step - warm)
+                diagnostics["audit_images"] = len(audit)
+                if not audit:
+                    diagnostics["audit_skip"] = "no_unused_fit_images"
+                audited = {}
+                updates = {}
+                with diag.observe(p, diagnostics):
+                    for key, candidate in trials.items():
+                        star.apply()
+                        candidate.apply()
+                        if key != "text":
+                            updates[key] = diag.vision_change(
+                                candidate, p.ref, parameters(vision)
+                            )
+                        if audit:
+                            scores = diag.paired_scores(
+                                p, audit, a.draws, seed + 600000, 0.5
+                            )
+                            audited[key] = scores[:, :, 0].mean(1).tolist()
+                diagnostics["trials"] = diag.audit_gate(answers, info["gate"], audited)
+                for key, item in diagnostics["trials"].items():
+                    item["vision_update"] = updates[key]
+                    item["cost"] = info["vision_cal"]["cost_diagnostics"][key]
+                self.log(
+                    "trial_audit", task=name, winner=winner, measurements=diagnostics
+                )
             star.apply()
             opt = trials[winner]
             opt.apply()
@@ -243,7 +290,7 @@ class Run:
         )
         return opt, info, step
 
-    def task(self, i, task, parts):
+    def task(self, i, task, parts, evaluation):
         p = self.policy
         n = self.schedule(self.a, len(parts["fit"]))
         seed = self.a.seed + (i + 1) * 1000000
@@ -268,6 +315,16 @@ class Run:
             self.out / f"ticket-{i + 1:02}.pt",
             {"mask": info.pop("mask"), "master": opt.master()},
         )
+        if self.a.diagnostics:
+            measurements = info["diagnostics"]
+            # Only the retained checkpoint is evaluated on old tasks. No replay in fit.
+            with diag.observe(p, measurements):
+                measurements["drift"] = {
+                    name: diag.drift(
+                        p, diag.unique_images(evaluation[name], self.a.diag_images)
+                    )
+                    for name in list(evaluation)[: i + 1]
+                }
         p.ref = None
         del opt
         activate(p.model, set())
@@ -289,6 +346,8 @@ class Run:
             "reports": self.reports,
             "stats": self.time_info(),
         }
+        if self.a.diagnostics:
+            result["diagnostic_summary"] = diag.summarize(self.reports)
         if len(self.matrix) == len(tasks) + 1:
             result["percent"] = metrics(self.matrix)
         save(self.out / "last.pt", dict(**result, history=self.history))
@@ -330,8 +389,13 @@ class Run:
         for i, task in enumerate(tasks):
             if i < len(self.reports):
                 continue
-            self.task(i, task, tr[task])
+            self.task(i, task, tr[task], te)
             self.evaluate(te)
+            if self.a.diagnostics:
+                measurements = self.reports[-1]["diagnostics"]
+                for j, (name, entry) in enumerate(measurements["drift"].items()):
+                    entry["accuracy_delta"] = self.matrix[-1][j] - self.matrix[-2][j]
+                self.log("diagnostics", task=task, measurements=measurements)
             self.persist(tasks)
 
 
@@ -355,6 +419,10 @@ def configure(a, device, revision):
                 f"Run exists in {out}. Specify --resume or a new --output-dir."
             )
         old = json.loads(cfg.read_text())
+        # Older checkpoints predate the optional probes.
+        old.setdefault("diagnostics", False)
+        if not a.diagnostics:
+            old.setdefault("diag_images", a.diag_images)
         diff = [
             k
             for k in data

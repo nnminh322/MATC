@@ -29,6 +29,10 @@ def integer(v):
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
+    report = sub.add_parser(
+        "report", help="Summarize a run with --diagnostics (CPU only)"
+    )
+    report.add_argument("directory", type=Path)
     for name, help_text in [
         ("data", "Download, verify and index the pinned dataset"),
         ("check", "Inspect local splits and verify images"),
@@ -57,6 +61,16 @@ def arguments(argv=None):
                 action="store_true",
                 help="Prepare missing data before training",
             )
+        s.add_argument(
+            "--diagnostics",
+            action="store_true",
+            help="Measure paired Text-First, Vision drift and rejected proposals",
+        )
+        s.add_argument(
+            "--diag-images",
+            type=integer,
+            help="Image limit per diagnostic panel (implies --diagnostics)",
+        )
         s.add_argument("--profile", choices=PROFILES, default="fast")
         s.add_argument(
             "--backbone",
@@ -103,7 +117,7 @@ def arguments(argv=None):
             s.add_argument("--output-dir", type=Path)
             s.add_argument("--resume", action="store_true")
     a = p.parse_args(argv)
-    if a.command == "data":
+    if a.command in ("data", "report"):
         return a
     if a.sample and a.profile != "smoke":
         p.error("--sample requires --profile smoke")
@@ -124,15 +138,21 @@ def arguments(argv=None):
     for k, v in zip(fields, PROFILES[a.profile]):
         if getattr(a, k, None) is None:
             setattr(a, k, v)
+    a.diagnostics = a.diagnostics or a.diag_images is not None
+    a.diag_images = a.diag_images or {"smoke": 4, "fast": 32, "main": 128}[a.profile]
     a.h = 1 if a.profile == "smoke" else 4
     a.gen_batch = a.gen_batch or (8 if a.backbone == "7b" else 16)
     a.micro_batch = a.micro_batch or (1 if a.backbone == "7b" else 2)
+    if a.diag_images < 2:
+        p.error("--diag-images must be at least 2 for the image permutation")
     if a.image_tokens < 4:
         p.error("Use at least 4 image tokens")
     if a.steps and a.steps <= a.h:
         p.error(f"Set --steps >= {a.h + 1} for a complete trial")
     if a.command == "train":
         suffix = "-sample" if a.sample else ""
+        if a.diagnostics:
+            suffix += "-diag"
         a.output_dir = (
             a.output_dir
             or ROOT
@@ -179,6 +199,14 @@ def plan(a):
         "history": k * a.history,
         "evaluation": (k + 1) * evaluations,
     }
+    if a.diagnostics:
+        work["text_probe"] = 4 * k * min(a.diag_images, a.cal) * a.group
+        work["audit"] = (
+            k * a.diag_images * a.draws * (candidates + 1) if candidates else 0
+        )
+        print(
+            "Extra generations are upper budgets. Drift also requires image-only forwards."
+        )
     count = sum(work.values())
     avg = min(
         a.max_new_tokens,
@@ -267,6 +295,10 @@ def check(a):
 
 def main():
     a = arguments()
+    if a.command == "report":
+        from scripts.v7.report import show
+
+        return show(a.directory)
     if a.command == "data":
         return prepare(a)
     if a.command == "check":

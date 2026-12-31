@@ -168,8 +168,15 @@ def calibrate(policy, gs, rows, history, budget, visual):
 
     scores = {n: zeros() for n in names}
     cost = zeros()
+    costs = {k: zeros() for k in ("pi", "z")} if visual and a.diagnostics else {}
     first = {n: {} for n in names}
     step_a = {}
+    # Independent halves estimate squared signal without storing more full gradients.
+    moments = (
+        {n: torch.zeros(2, device=policy.device, dtype=torch.float64) for n in names}
+        if a.diagnostics
+        else {}
+    )
     R = len(rows) // (2 * a.batch)
     if not R or len(rows) != 2 * R * a.batch:
         raise ValueError("Calibration must contain two equal halves of whole batches")
@@ -185,6 +192,12 @@ def calibrate(policy, gs, rows, history, budget, visual):
                 for spec in g.tensors:
                     k, axis = spec.name, spec.axis
                     v = grad(params[k])
+                    if moments:
+                        moments[name][0] += v.square().sum() / (2 * R)
+                        if j >= R:
+                            moments[name][1] += (
+                                first[name][k].to(v.device) * v
+                            ).sum() / R
                     if name == "gain":
                         u = first_step(v)
                         if j < R:
@@ -206,11 +219,15 @@ def calibrate(policy, gs, rows, history, budget, visual):
                                     u2 * history["pi"][k].to(v.device), axis
                                 )
                                 cost[key].add_(term, alpha=1 / (4 * R * c))
+                                if costs:
+                                    costs["pi"][key].add_(term, alpha=1 / (4 * R * c))
                             if key in history["z"]:
                                 term = reduce_channel(u2, axis) * history["z"][key].to(
                                     v.device
                                 )
                                 cost[key].add_(term, alpha=1 / (4 * R * c))
+                                if costs:
+                                    costs["z"][key].add_(term, alpha=1 / (4 * R * c))
                     if j < R:
                         if j == 0:
                             first[name][k] = v.cpu() / R
@@ -221,6 +238,17 @@ def calibrate(policy, gs, rows, history, budget, visual):
                         scores[name][key].sub_(term, alpha=1 / (2 * R * c))
     activate(policy.model, set())
     info = {"batches": stats, "eligible": capacity(gs), "budget": budget}
+    if moments:
+        info["gradient"] = {}
+        for name, m in moments.items():
+            energy, signal = m.tolist()
+            noise = energy - signal
+            info["gradient"][name] = {
+                "rms": math.sqrt(energy / capacity(gs)),
+                "signal_sq": signal,
+                "noise_sq": noise,
+                "signed_snr": signal / noise if noise > 0 else None,
+            }
     options = {}
     if not any(item["contrast"] for item in stats):
         info["skip"] = "no_answer_contrast"
@@ -235,6 +263,27 @@ def calibrate(policy, gs, rows, history, budget, visual):
         k: sum(len(m.get(g.group_id, [])) * g.elems_per_channel for g in gs)
         for k, (m, _) in options.items()
     }
+    if costs:
+        # Replay only the ranking on the same gradients, never add a trial to the gate.
+        info["cost_diagnostics"] = {}
+        for n, (mask, risk) in options.items():
+            details = {"combined": risk}
+            for key, component in costs.items():
+                alternative, _ = rank(gs, scores[n], component, budget)
+                retained = sum(
+                    len(set(ids).intersection(alternative.get(layer, [])))
+                    for layer, ids in mask.items()
+                )
+                details[key] = {
+                    "risk": sum(
+                        float(component[g.group_id][mask[g.group_id]].sum())
+                        * g.elems_per_channel
+                        for g in gs
+                        if g.group_id in mask
+                    ),
+                    "overlap_fraction": retained / sum(map(len, mask.values())),
+                }
+            info["cost_diagnostics"][n] = details
     return options, info
 
 

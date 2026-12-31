@@ -1,684 +1,736 @@
-# MATC: Hiệu chuẩn Ticket Đa phương thức Bất đối xứng cho Học Suy luận VLM Liên tục
+# MATC — Chọn ticket Vision khi tín hiệu hiệu chuẩn đến từ Text
 
-*Bản thảo Paper (Phần Lý thuyết & Phương pháp — Không bao gồm Thực nghiệm) · 30/12/2026*
+**Modality-Aware Ticket Calibration cho học suy luận đa phương thức liên tục, không replay**
 
----
+Đề xuất nghiên cứu V7 · 31/12/2026 · Học liên tục không replay trên VLM sinh câu trả lời
 
-## Tóm tắt (Abstract)
+[Hai gap](#gaps) · [MATC](#matc) · [Chọn benchmark](#benchmark) · [E1](#e1) · [E2](#e2) · [E3](#e3) · [Tiêu chí quyết định](#decision) · [Baseline](#baseline) · [Bảng chính](#metrics) · [MRCL](#mrcl) · [Trạng thái mã](#implementation)
 
-Học tăng cường liên tục với phần thưởng kiểm chứng được (Continual RLVR) đòi hỏi mô hình thị giác–ngôn ngữ (VLM) phải tiếp thu các kỹ năng suy luận mới mà không đánh mất những năng lực đã học. Trong thiết lập không lưu dữ liệu cũ (replay-free), một thực hành phổ biến là đóng băng hoàn toàn bộ mã hóa ảnh (ViT) vì việc cập nhật ViT ngây thơ thường gây suy giảm năng lực cũ nặng nề hơn cập nhật mô hình ngôn ngữ (LLM). Tuy nhiên, đóng băng ViT tạo ra một trần thích nghi cứng trên các tác vụ đòi hỏi phân biệt chi tiết thị giác mới.
+<a id="gaps"></a>
+## Tóm tắt
 
-Chúng tôi chỉ ra rằng hiện tượng trên bắt nguồn từ một nghịch lý cấu trúc của VLM dưới RLVR: **nhánh cần được lựa chọn tham số cẩn trọng nhất (Vision — do biểu diễn ảnh dày đặc và dùng chung cho mọi câu hỏi) lại chính là nhánh nhận tín hiệu chọn tham số kém tin cậy nhất (do chuỗi suy luận và phần thưởng đều nằm ở đầu Text).** Phân tích đạo hàm tại giao diện ảnh–ngôn ngữ cho thấy tín hiệu truyền ngược về ViT bị pha loãng bởi các token văn bản không phụ thuộc ảnh và bị lọc qua cách đọc hiện tại của LLM; dưới bộ tối ưu thích nghi dạng Adam, nhiễu có tỷ số tín hiệu thấp này vẫn bị chuẩn hóa thành các bước dịch chuyển đáng kể đổ vào không gian biểu diễn không được giám sát, gây quên mạnh mà học mới ít.
+Khi học giải hình học, mô hình có thể cần đọc một con số nhỏ trên hình rồi suy luận qua nhiều bước. Đổi cách mã hóa nét và ký hiệu trong ViT có thể ảnh hưởng đến hàng loạt câu hỏi cũ. Nhưng phần thưởng đến ở cuối lời giải và chỉ một số quyết định sinh token có thể thực sự dựa vào con số ấy. **Nhánh có nguy cơ gây quên lớn hơn cũng có thể là nhánh mà rollout hiện tại chọn sai nhiều hơn.**
 
-Từ chẩn đoán đó, chúng tôi giới thiệu **MATC (Modality-Aware Ticket Calibration)**, phương pháp phân bổ và huấn luyện các tập tham số thưa (*tickets*) bất đối xứng giữa Vision và Text mà không cần replay. MATC sử dụng ba cơ chế gắn trực tiếp với ba tầng suy biến của tín hiệu hiệu chuẩn: (1) tập trung gradient hiệu chuẩn của Vision vào các token thực sự phụ thuộc ảnh để khử nhiễu pha loãng; (2) kết hợp độ nhạy hành vi với năng lượng Jacobian của biểu diễn ảnh để ước lượng chi phí can nhiễu lên cả những đặc trưng thị giác không được task hiện tại truy vấn; và (3) cho ticket Text thích nghi trước một chặng ngắn để làm sắc nét bộ đọc ảnh trước khi chấm chọn và lọc an toàn ticket Vision. Khi suy luận, toàn bộ chuỗi nhiệm vụ dùng chung một mô hình duy nhất không cần mã định danh task.
+MATC cho Text thích nghi ngắn, chấm lại các nhóm Vision bằng gradient gốc và tín hiệu từ token nhạy ảnh, đồng thời tính rủi ro đối với hành vi và biểu diễn cũ. MATC thử tối đa hai ticket Vision và chỉ mở ViT nếu có bằng chứng cải thiện trên ảnh mới so với tiếp tục học cùng ticket Text. Mọi nhánh của MATC đều học bằng cùng loss GRPO. Điểm nhiệm vụ cũ chỉ được mở cho người đánh giá sau khi khóa quyết định.
 
----
+| Khoảng trống nghiên cứu | MATC xử lý thế nào? | Bằng chứng cần có |
+|---|---|---|
+| **Gap 1 · Modality mismatch.** Sửa biểu diễn ảnh dùng chung có thể làm quên nhiều hơn sửa cách suy luận theo ngữ cảnh. | Giới hạn vùng ViT được mở. Phạt các nhóm dự kiến làm thay đổi mạnh hành vi hoặc đặc trưng ảnh từng nhạy trong quá khứ. Giữ lựa chọn đóng băng ViT. | **E1** so mức quên ở cùng mức học mới. **E3** đo giá trị riêng của thông tin lịch sử Vision. |
+| **Gap 2 · Rollout calibration blind spot.** Tín hiệu qua Text có thể đánh giá sai nhóm Vision cần học hoặc cần giữ. | Xếp hạng riêng từng nhánh. Sau khi Text học, thử thêm cách chấm dựa trên token nhạy ảnh. Chỉ mở Vision khi học thử bằng loss gốc cho bằng chứng ngoài mẫu. Dùng lịch sử cho phần câu hỏi mới bỏ qua. | **E2** so chất lượng xếp hạng giữa hai nhánh và với hiệu chuẩn lại thông thường. **E3** đo thiệt hại khi chọn sai. |
 
-## 1. Giới thiệu (Introduction)
+**Kiểm chứng chính.** Giữ nguyên thứ tự bảy nhiệm vụ của [Lai và cộng sự, ICML 2026](https://proceedings.mlr.press/v306/lai26h.html). Chẩn đoán sâu ở GQA → Geometry3K và PathVQA → Super-CLEVR. Chạy MRCL riêng để kiểm tra khả năng chuyển sang loại suy luận và verifier khác. Các baseline bên ngoài đều lấy từ công trình đã được hội nghị nhận.
 
-Học tăng cường với phần thưởng kiểm chứng được (RLVR) giúp nâng cao năng lực suy luận thông qua các kết quả có thể chấm tự động (Shao et al., 2024). Trong bối cảnh học liên tục qua một chuỗi nhiệm vụ đa phương thức, VLM phải giải quyết bài toán kép: nếu mô hình hầu như không thay đổi thì ít quên nhưng không học được kỹ năng mới; ngược lại, cập nhật tự do dễ xóa nhòa các năng lực trước đó (Luo et al., 2026b). Chúng tôi nghiên cứu bài toán này trong điều kiện **không replay**, chỉ sử dụng dữ liệu của nhiệm vụ hiện tại cùng các thống kê lịch sử gọn nhẹ để huấn luyện một mô hình tích lũy duy nhất.
+**Trạng thái bằng chứng.** Thử nghiệm nhỏ trên Mac dùng mô hình 256M, hai MLP và đường đi hai bước. ViT đóng cả ba seed, điểm cũ gần mức đoán đều và ảnh đúng chưa có lợi thế so với ảnh tráo. Kết quả này cho thấy cần đo năng lực cũ và mức dùng ảnh trước khi diễn giải E1–E3. Chưa có kết quả xác nhận MATC trên hai chuỗi đề xuất.
 
-Các hướng tiếp cận hiện có trên mô hình ngôn ngữ thường dựa vào phát lại dữ liệu (Luo et al., 2026a), phạt dịch chuyển tham số theo độ nhạy lịch sử như EWC và CPO (Kirkpatrick et al., 2017; Luo et al., 2026b), hoặc cô lập tham số qua các mạng con thưa và adapter bậc thấp (Mallya and Lazebnik, 2018; Wang et al., 2023; Zhang et al., 2025). Khi chuyển sang VLM, nhiều hệ thống chọn giải pháp an toàn là đóng băng bộ mã hóa thị giác và chỉ cập nhật nhánh ngôn ngữ. Thực hành này thường giữ điểm tổng thể tốt hơn việc mở toàn bộ VLM, nhưng lại bỏ ngỏ câu hỏi cốt lõi: *vì sao mở Vision theo cách thông thường lại dễ làm hỏng mô hình, và làm thế nào để cập nhật có chọn lọc đúng những tham số thị giác cần thiết khi tác vụ mới vượt quá khả năng của biểu diễn ảnh gốc?*
+## 1. Tại sao phải chọn ticket Vision, và tại sao khó chọn đúng?
 
-Chúng tôi lập luận rằng câu trả lời nằm ở **hai sự bất đối xứng gắn kết chặt chẽ** giữa đầu Vision và đầu Text trong VLM sinh văn bản:
+### 1.1. Bất đối xứng về phạm vi ảnh hưởng
 
-- **Thứ nhất, bất đối xứng về mật độ thông tin và phạm vi gây quên (*Modality Mismatch*).** Một bức ảnh chứa đồng thời chữ viết, hình học, màu sắc và bố cục không gian, trong khi câu hỏi hiện tại chỉ giám sát một lát cắt nhỏ. Vì ViT mã hóa ảnh độc lập với câu hỏi thành biểu diễn dùng chung, một cập nhật phục vụ nhiệm vụ mới dễ làm xê dịch các chiều biểu diễn không được hỏi tới và lan truyền sai lệch sang mọi nhiệm vụ thị giác cũ. Ngược lại, LLM sinh token có điều kiện theo ngữ cảnh nên dễ điều chỉnh mạch suy luận cục bộ hơn. Do đó, nhánh Vision đòi hỏi sự chọn lọc tham số nghiêm ngặt hơn nhánh Text.
-- **Thứ hai, bất đối xứng về độ tin cậy của tín hiệu chọn tham số (*Calibration Blind Spot*).** Để chọn một tập tham số thưa (*ticket*) đáng cập nhật trước khi huấn luyện, cách tự nhiên là đo gradient từ các chuỗi trả lời mẫu (*rollout calibration*). Tuy nhiên, phần thưởng RLVR nằm ở đầu ra văn bản. Khi truyền ngược qua hàng chục tầng giải mã về ViT, tín hiệu vừa bị lệch thang và suy giảm tỷ số tín hiệu trên nhiễu, vừa bị pha loãng bởi hàng trăm token lập luận thuần văn bản không dựa vào ảnh. Sâu hơn, gradient chỉ phản ánh những gì LLM *hiện tại* đang đọc từ ảnh: các đặc trưng sống còn với nhiệm vụ cũ nhưng không được hỏi tới, cũng như các đặc trưng mới mà LLM chưa biết khai thác, đều không bộc lộ tín hiệu rõ ràng.
+Một ảnh chứa chữ, hình dạng, màu sắc, số lượng và quan hệ không gian. Mỗi câu hỏi chỉ yêu cầu một phần. Trong kiến trúc đang xét, ViT tạo các token ảnh độc lập với câu hỏi. Nhiều câu hỏi cùng sử dụng các token ấy. Chỉnh ViT để giải một câu hỏi có thể làm trôi biểu diễn dùng cho những câu hỏi còn lại.
 
-Ghép hai mắt xích trên dẫn tới nghịch lý trung tâm của bài báo:
+LLM sinh lời giải theo ngữ cảnh. Nó có thể thích nghi bằng cách sửa một bước suy luận mà vẫn giữ nguyên đầu vào thị giác. Nó cũng có thể quên cách đọc ảnh cũ dù ViT đứng yên. Vì vậy, **Vision gây quên nhiều hơn ở cùng ngân sách và mức học mới** là giả thuyết so sánh cần E1 kiểm tra. Mật độ thông tin của ảnh tự nó chưa đủ để kết luận.
 
-> **Nhánh cần được lựa chọn tham số cẩn trọng nhất để tránh quên lan rộng (Vision) lại chính là nhánh nhận tín hiệu hiệu chuẩn kém tin cậy nhất từ quá trình sinh văn bản.**
+Nếu chỉ học Text đã đủ thì đóng băng ViT là đối chứng mạnh. Khi một nhiệm vụ cần phân biệt chi tiết mà biểu diễn hiện có chưa hỗ trợ tốt, ta muốn mở đúng phần ViT hữu ích và bảo vệ phần còn lại. Theo trực giác của Lottery Ticket Hypothesis, gọi **ticket** là tập nhóm tham số được phép cập nhật trên mô hình đã tiền huấn luyện. Phần bị khóa vẫn tham gia suy luận.
 
-Để hóa giải nghịch lý này, chúng tôi đề xuất **MATC (Modality-Aware Ticket Calibration)**, một phương pháp chọn và huấn luyện ticket bất đối xứng cho continual VLM reasoning không replay. Ở mỗi nhiệm vụ, MATC chỉ mở một tập nhỏ các nhóm tham số trong LLM và các nhóm kênh MLP trong ViT. Thay vì dùng chung một thước đo gradient thô cho toàn mô hình, MATC tách riêng quyết định phân bổ của hai nhánh theo đúng vai trò vật lý của chúng tại giao diện ảnh–ngôn ngữ. Trước hết, nhánh Text được hiệu chuẩn và huấn luyện trước trong một cửa sổ ngắn ở đầu nhiệm vụ để điều chỉnh cách đọc ảnh và định dạng suy luận. Tiếp theo, tại trạng thái đọc đã thích nghi đó, MATC hiệu chuẩn nhánh Vision bằng gradient được trọng số hóa theo mức độ phụ thuộc ảnh của từng token, kết hợp với dự báo dịch chuyển kiểu Adam (Kingma and Ba, 2015). Để bảo vệ những đặc trưng ảnh mà nhiệm vụ hiện tại không nhìn thấy, chi phí phân bổ của mỗi nhóm Vision kết hợp độ nhạy chính sách cũ với độ nhạy hình học của chính biểu diễn ảnh tích lũy qua các nhiệm vụ trước. Cuối cùng, một cổng chọn lọc an toàn chỉ mở các nhóm Vision có lợi ích ròng dương — tự động thu về chế độ đóng băng ViT trên những nhiệm vụ chỉ cần thích nghi ngôn ngữ.
+### 1.2. Bất đối xứng về tín hiệu chọn ticket
 
-Đóng góp chính của bài báo gồm ba phần:
+Trong học tăng cường với phần thưởng kiểm chứng được (RLVR), mô hình sinh câu trả lời và verifier chấm kết quả. Gradient đi từ quyết định sinh token qua decoder và giao diện ảnh–ngôn ngữ về ViT. Ba tình huống đòi hỏi ba phép kiểm tra khác nhau.
 
-- **Chẩn đoán cơ chế bất đối xứng trong VLM RLVR:** Phân rã tín hiệu học qua giao diện ảnh–ngôn ngữ để chỉ ra vì sao nhiễu từ các token văn bản dưới bộ tối ưu thích nghi biến gradient nhỏ ở ViT thành dịch chuyển biểu diễn không được giám sát, đồng thời làm rõ điểm mù bậc nhất đối với cả đặc trưng cần học lẫn đặc trưng cần giữ (Mục 3).
-- **Tiêu chí hiệu chuẩn ticket có nhận thức phương thức:** Thiết kế phép đo lợi ích khử pha loãng ở cấp token cho Vision, kết hợp cùng chi phí can nhiễu kép (hành vi chính sách và hình học biểu diễn ảnh) không cần lưu dữ liệu cũ (Mục 4.1–4.3).
-- **Quy trình phân bổ phân tầng kèm cổng an toàn:** Xây dựng lịch hiệu chuẩn `Text-First` nối tiếp và quy tắc cổng chọn lọc giúp mở đúng các kênh thị giác có lợi ích ròng dương mà không tốn bước huấn luyện thử phải hủy bỏ, đồng thời bảo toàn tính cô lập tham số tuyệt đối ngoài ticket (Mục 4.4).
+1. **Lệch thang hoặc nhiễu.** Gradient Vision có thể nhỏ, dao động hoặc bị lấn át khi xếp chung với Text. Tách ngân sách hai nhánh, thử chuẩn hóa và tăng số rollout. Độ sâu của mạng chưa chứng minh tín hiệu suy hao.
+2. **Pha loãng theo token.** Một lời giải có thể dài dù chỉ vài quyết định phụ thuộc chi tiết ảnh. Kiểm tra xem nhấn mạnh những token nhạy với ảnh có cải thiện thứ hạng ticket so với trọng số đều hoặc trọng số tráo vị trí hay không.
+3. **Điểm mù do chính sách hiện tại.** Một chi tiết chưa được LLM khai thác có thể hữu ích sau khi LLM thích nghi. Một chi tiết khác từng cần cho nhiệm vụ cũ có thể không được hỏi tới. Thêm mẫu tại cùng checkpoint có thể chỉ ước lượng chính xác hơn một gradient gần 0.
 
----
+> **Câu hỏi trung tâm.** Làm sao xác định vùng Vision nên học và vùng nên bảo vệ khi nhánh dễ gây quên hơn cũng có thể nhận tín hiệu chọn vùng kém tin cậy hơn?
 
-## 2. Nghiên cứu liên quan (Related Work)
+### 1.3. Từ chẩn đoán đến thiết kế
 
-**Học tăng cường liên tục cho suy luận.** GRPO và biến thể cấp chuỗi GSPO tối ưu chính sách dựa trên phần thưởng tương đối giữa các câu trả lời cho cùng một câu hỏi (Shao et al., 2024). Trong học liên tục, CPR phát lại các câu hỏi lịch sử để duy trì hành vi cũ (Luo et al., 2026a), trong khi CPO hướng tới thiết lập không replay cho VLM bằng cách phạt dịch chuyển trên những tọa độ tham số từng thay đổi mạnh ở các nhiệm vụ trước (Luo et al., 2026b). Dù chứng minh được rằng RL cũng gây quên đáng kể trên chuỗi tác vụ suy luận đa phương thức, CPO xử lý mọi tham số của ViT và LLM bằng cùng một quy tắc dịch chuyển sau huấn luyện. MATC giải quyết bài toán ở giai đoạn *trước và trong khi phân bổ*: xác định vùng tham số nào được phép cập nhật dựa trên sự khác biệt cấu trúc giữa tín hiệu thị giác và tín hiệu ngôn ngữ.
+MATC phân biệt ba quyết định. Tín hiệu hiện tại và thống kê lịch sử giúp **đề cử** nhóm tham số. Lợi ích tăng thêm so với chỉ học Text quyết định **có mở ViT hay không**. Điểm cũ trên dữ liệu đánh giá độc lập sau khi khóa lựa chọn cho biết phương pháp **có thực sự giảm quên hay không**. Chỉ hai quyết định đầu thuộc thuật toán.
 
-**Bất đối xứng phương thức trong học liên tục VLM.** Trong học giám sát và đối chiếu, Schrodi et al. (2024) chỉ ra sự chênh lệch mật độ thông tin giữa ảnh và chú thích văn bản, còn Huang et al. (2022) phân tích hiện tượng cạnh tranh phương thức khiến một nhánh chậm nhận tín hiệu học hơn nhánh kia. Trên VLM học liên tục, MG-CLIP và FPCD bảo toàn cấu trúc tương tự ảnh–văn bản cho mô hình hai tháp (Huang et al., 2025; Peng et al., 2025), trong khi AIM nhấn mạnh sự khác biệt quy mô tham số giữa bộ chiếu thị giác nhỏ và bộ giải mã ngôn ngữ lớn (AIM, 2026). Khác với bất đối xứng về *kích thước* trong học có nhãn chuẩn, bất đối xứng mà MATC giải quyết là bất đối xứng về *khả năng quan sát qua tín hiệu phần thưởng* khi mọi giám sát RLVR đều đi qua chuỗi token sinh tự do ở đầu Text.
+Đóng góp dự kiến gồm một chẩn đoán có thể bác bỏ cho hai bất đối xứng, một cách hiệu chuẩn ticket Vision có thể từ chối mở ViT và một giao thức đo đồng thời khả năng học mới (*plasticity*) cùng khả năng giữ kiến thức (*stability*). Cơ chế thăm dò đối tác hai chiều của V6 được giữ làm đối chứng khi học Text trước không làm lộ tín hiệu thị giác.
 
-**Thích nghi thưa và Lottery Tickets.** Tư duy chọn mạng con thưa sau hiệu chuẩn xuất phát từ giả thuyết Lottery Ticket (Frankle and Carbin, 2019) và được mở rộng sang tinh chỉnh LLM qua LoTA, LoTTO (Panda et al., 2024), GPS (Zhang et al., 2024) và LoRI (Zhang et al., 2025). Các nghiên cứu gần đây trên LLM thuần văn bản ghi nhận nhiều mặt nạ thưa ngẫu nhiên vẫn có thể học tốt dưới RLVR (Damirchi et al., 2025). Tuy nhiên, việc đạt mức học mới tương đương không có nghĩa là các mặt nạ đó gây ra mức độ can nhiễu như nhau lên các nhiệm vụ cũ — đặc biệt ở bộ mã hóa ảnh dùng chung. Ở đây, chúng tôi dùng khái niệm *ticket* như một mặt nạ phân bổ quyền cập nhật trong mô hình tiền huấn luyện cố định cấu trúc, không tuyên bố tương đương với huấn luyện lại từ đầu.
+## 2. Vị trí của MATC và phạm vi đóng góp
 
-**Độ nhạy lịch sử và mức phụ thuộc ảnh theo token.** EWC, K-FAC và các phương pháp adapter có kiểm soát chi phí sử dụng thông tin Fisher để ước lượng mức độ một bước cập nhật làm xê dịch phân phối đầu ra cũ (Kirkpatrick et al., 2017; Martens and Grosse, 2015; Das Biswas et al., 2026). Song song đó, trong huấn luyện RL đa phương thức đơn nhiệm vụ, VEPO và VDA khai thác việc chỉ một số token trong chuỗi suy luận thực sự nhạy với đầu vào thị giác (VEPO, 2026; VDA, 2026). MATC kết nối hai dòng ý tưởng này vào bài toán chọn tham số liên tục: dùng độ nhạy thị giác cấp token để làm sạch ước lượng lợi ích học của ViT, và bổ sung năng lượng Jacobian của biểu diễn ảnh vào chi phí lịch sử để bảo vệ những hướng thị giác mà thông tin Fisher của nhiệm vụ mới không quan sát được.
+**Gap 1.** [VAST, ECCV 2026](https://eccv.ecva.net/virtual/2026/poster/4357) đã quan sát bất đối xứng quên trong CLIP học tăng dần theo lớp. Ở đây, Text là decoder sinh lời giải và nhận thông tin từ ViT. [RCL, NeurIPS 2026](https://neurips.cc/virtual/2026/poster/153314) cho thấy độ đúng có thể che mất thay đổi trong cách dùng bằng chứng. E1 hỏi liệu cập nhật riêng ViT có làm giảm độ đúng cũ nhiều hơn cập nhật riêng decoder **khi hai bên học mới tương đương**, đồng thời tách vai trò của projector.
 
----
+**Gap 2.** [VNG-CT, NeurIPS 2026](https://neurips.cc/virtual/2026/poster/149631) dùng mức cần ảnh của mẫu để định tuyến gradient. [VPPO, ICLR 2026](https://iclr.cc/virtual/2026/poster/10008609) dùng phụ thuộc ảnh của token để chỉnh tín hiệu RLVR. [Model-Dowser, ICML 2026](https://proceedings.mlr.press/v306/hwang26g.html) bảo vệ tham số quan trọng, kể cả khi mở ViT và decoder. MATC cần chứng minh rằng sau cùng một chặng Text, thông tin ảnh giúp **xếp đúng nhóm ViT cần cập nhật** và lịch sử giúp **giữ nhóm cần bảo vệ**. E2 và E3 kiểm tra trên cùng các nhóm bằng cập nhật thật.
 
-## 3. Thiết lập và Chẩn đoán Cơ chế Bất đối xứng
+**Đối thủ gần nhất.** [Lai và cộng sự](https://proceedings.mlr.press/v306/lai26h.html) thấy RFT có thể vốn đã ít quên trên một số chuỗi. [RaPO, NeurIPS 2026](https://neurips.cc/virtual/2026/poster/151854) thưởng các quỹ đạo ít trôi so với policy trước. V7 phải đo phần lợi ích tăng thêm của việc chọn tham số bên cạnh tác dụng của học on-policy, lọc mẫu và giữ hành vi. Từ [Lottery Ticket Hypothesis, ICLR 2019](https://openreview.net/forum?id=rJl-b3RcF7), V7 chỉ mượn ý tưởng chọn mạng con. Thí nghiệm không khởi tạo lại mô hình.
 
-Mục này đặt nền tảng ký hiệu và tách nhỏ từng mắt xích toán học để trả lời câu hỏi: *chuyện gì thực sự xảy ra với tín hiệu chọn tham số khi đi từ phần thưởng văn bản ngược về bộ mã hóa ảnh?* Các chứng minh đầy đủ được trình bày tại Phụ lục B.
+## 3. Điều có thể suy ra từ gradient và điều cần đo
 
-### 3.1. Mô hình, Đơn vị Phân bổ và Hiệu chuẩn
+### 3.1. Thiết lập
 
-**Chuỗi nhiệm vụ không replay.** Mô hình học lần lượt $T$ nhiệm vụ $\mathcal{D}_1, \dots, \mathcal{D}_T$ với ranh giới nhiệm vụ đã biết. Ở nhiệm vụ $t$, thuật toán chỉ truy cập tập huấn luyện hiện tại $\mathcal{D}_t$, hàm chấm thưởng tự động (verifier), trọng số đầu nhiệm vụ $\theta_{t-1}$ và các thống kê độ nhạy dạng vô hướng đã lưu từ các nhiệm vụ $k < t$. Không có ảnh, câu hỏi hay câu trả lời cũ nào được lưu lại. Khi suy luận, một mô hình duy nhất phục vụ mọi nhiệm vụ mà không cần mã nhận diện task.
+Tại nhiệm vụ $t$, thuật toán có checkpoint đầu nhiệm vụ $\theta_0=(v_0,l_0)$, dữ liệu huấn luyện hiện tại, verifier và thống kê tổng hợp từ các nhiệm vụ đã kết thúc. Không lưu ảnh, đặc trưng từng ảnh, câu hỏi, nhãn hay rollout cũ để huấn luyện. Khi suy luận dùng một mô hình, không cần mã nhiệm vụ. Ranh giới nhiệm vụ được biết trước.
 
-**Đơn vị phân bổ ở hai nhánh.** Một VLM tiêu chuẩn gồm bộ mã hóa thị giác (ViT), khối chiếu giao diện (merger / projector) và bộ giải mã ngôn ngữ (LLM). Chúng tôi giữ cố định khối chiếu, các lớp chuẩn hóa và lớp nhúng từ vựng để neo hệ quy chiếu giao tiếp giữa hai nhánh, rồi chia tham số có thể cấp phát thành các *đơn vị phân bổ* rời nhau:
-
-- Ở **nhánh Vision**, mỗi đơn vị $i \in \mathcal{P}_V$ là một kênh (hoặc bó kênh) MLP trong ViT, gom chung hàng chiếu vào, hệ số chệch và cột chiếu ra tương ứng, gom thành vector $\mathbf{v}_i \in \mathbb{R}^{c_i}$. Gom trọn kênh giúp kiểm soát đồng thời điều kiện kích hoạt đặc trưng lẫn cách đặc trưng đó ghi vào dòng dư (chi tiết hình học tại Phụ lục A.2).
-- Ở **nhánh Text**, mỗi đơn vị $j \in \mathcal{P}_L$ là một nhóm tọa độ tuyến tính $\mathbf{l}_j \in \mathbb{R}^{c_j}$ trong các tầng giải mã LLM (chẳng hạn theo hàng chiếu hoặc kênh MLP).
-
-Một **ticket** ở nhiệm vụ $t$ là cặp tập con $(\mathcal{S}_t^V, \mathcal{S}_t^L) \subseteq \mathcal{P}_V \times \mathcal{P}_L$. Trong suốt nhiệm vụ $t$, chỉ các tham số thuộc ticket được cập nhật; mọi tham số ngoài ticket bị khóa tuyệt đối (kể cả trước quán tính bộ tối ưu và weight decay).
-
-**Pha hiệu chuẩn trước cập nhật.** Để chấm điểm các đơn vị trước khi mở khóa, pha *hiệu chuẩn* (*calibration*) lấy mẫu $n_{\mathrm{cal}}$ câu hỏi từ $\mathcal{D}_t$, sinh $G$ câu trả lời cho mỗi câu hỏi từ chính sách hiện tại và chấm thưởng nhị phân $R \in \{0, 1\}$, rồi tính đạo hàm của hàm mục tiêu RLVR (tổ hợp surrogate GSPO/GRPO đã cắt tỉa, định nghĩa đầy đủ tại Phụ lục A.1, Eqs. (15)–(17)) **mà không thay đổi trọng số mô hình**. Vì đạo hàm được đo trước khi áp mặt nạ, mọi đơn vị đang đóng đều được đánh giá.
-
-### 3.2. Phân rã Tín hiệu tại Giao diện Ảnh–Ngôn ngữ
-
-Để thấy sự khác biệt bản chất giữa việc chấm điểm $\mathbf{v}_i$ và $\mathbf{l}_j$, ta theo dõi đường đi của thông tin qua giao diện thị giác.
-
-**Tách khả năng biến đổi ảnh khỏi cách ngôn ngữ đọc ảnh.** Với ảnh đầu vào $I$, bộ mã hóa thị giác tạo ra biểu diễn ảnh $Z_v(I) \in \mathbb{R}^{M \times d_Z}$ (gồm toàn bộ các token thị giác đi vào bộ giải mã) hoàn toàn **không phụ thuộc vào câu hỏi $Q$**. Với mục tiêu phần thưởng kỳ vọng $J(v, l) = \mathbb{E}_{(I,Q)\sim\mathcal{D}_t}\mathbb{E}_{Y\sim\pi_l(\cdot \mid Z_v(I), Q)}[r(I, Q, Y)]$, quy tắc dây chuyền tách gradient kỳ vọng của đơn vị Vision $i$ thành tích của hai thành phần độc lập về vai trò:
+Ký hiệu $Z_v(I)$ là toàn bộ đặc trưng ảnh đi vào decoder, kể cả các đường DeepStack nếu kiến trúc có dùng. Gộp các bộ chiếu cố định vào giao diện. Với câu hỏi $Q$, chuỗi $Y$ và reward $r\in[0,1]$, đặt $J_t(v,l)=\mathbb E_{I,Q}\mathbb E_{Y\sim\pi_l(\cdot\mid Z_v(I),Q)}r(I,Q,Y)$. Viết gọn $Z$ cho vector đặc trưng. Khi có thể đổi đạo hàm và kỳ vọng,
 
 $$
-\bar{\mathbf{g}}_i
-= \nabla_{\mathbf{v}_i} J(v, l)
-= \mathbb{E}_{(I, Q) \sim \mathcal{D}_t}
-\Big[
-\underbrace{D_i(I)^\top}_{\substack{\text{Khả năng biến đổi ảnh} \\ \text{(độc lập câu hỏi)}}}
-\underbrace{\mathbf{e}_l(I, Q)}_{\substack{\text{Bộ lọc đọc ảnh của LLM} \\ \text{(phụ thuộc câu hỏi \& chính sách)}}}
-\Big].
+\nabla_{v_i}J_t
+=\mathbb E_{I,Q}\big[D_i(I)^\top e_l(I,Q)\big],
+\quad D_i=\frac{\partial Z_v(I)}{\partial v_i},
+\quad e_l=\nabla_Z\mathbb E_{Y\mid Z,Q}r(I,Q,Y).
 \tag{1}
 $$
 
-Trong công thức này, $D_i(I) = \partial \operatorname{vec}(Z_v(I)) / \partial \mathbf{v}_i$ là ma trận Jacobian cho biết việc sửa đơn vị $\mathbf{v}_i$ làm xê dịch các token ảnh theo những hướng nào, còn $\mathbf{e}_l(I, Q) = \nabla_{\operatorname{vec}(Z)} \mathbb{E}_{Y \mid Z, Q}[r]$ cho biết phần thưởng hiện tại nhạy với hướng biểu diễn ảnh nào dưới cách đọc của LLM.
+$D_i$ mô tả những gì nhóm Vision $i$ có thể thay đổi trong ảnh. $e_l$ mô tả reward của câu hỏi này nhạy với hướng nào dưới cách đọc hiện tại của LLM. (1) là đạo hàm reward kỳ vọng. Trong pilot, $r$ dùng cho $J_t$, cổng và chẩn đoán là điểm đáp án. GRPO tối ưu surrogate với reward huấn luyện $r^{\rm train}$ có thể kèm điểm định dạng và thêm phạt KL (§5.1, Phụ lục A). Hai gradient không mặc nhiên cùng hướng.
 
-**Tách biến đổi có ích cho hiện tại khỏi biến đổi trôi ngầm gây quên.** Giả sử đơn vị Vision $i$ dịch chuyển một bước nhỏ $\Delta \mathbf{v}_i$, làm biểu diễn ảnh thay đổi xấp xỉ $D_i(I)\Delta \mathbf{v}_i$. Tại mỗi mẫu $(I, Q)$ có $\mathbf{e}_l(I, Q) \neq \mathbf{0}$, gọi $\Pi_\parallel$ là phép chiếu trực giao lên hướng đọc $\mathbf{e}_l(I, Q)$ và $\Pi_\perp = I - \Pi_\parallel$ là phép chiếu lên không gian trực giao còn lại. Định lý Pythagoras tách tổng năng lượng dịch chuyển biểu diễn ảnh thành hai phần rõ rệt:
+### 3.2. Gap 1 — Trôi biểu diễn là một nguồn rủi ro
+
+Với $h=D_i\Delta v_i$ và $e_l\ne0$, đặt $\Pi_\parallel=e_le_l^\top/\|e_l\|^2$ và $\Pi_\perp=\mathrm{Id}-\Pi_\parallel$. Khi ấy
 
 $$
-\| D_i(I) \Delta \mathbf{v}_i \|_2^2
-=
-\underbrace{\| \Pi_\parallel D_i(I) \Delta \mathbf{v}_i \|_2^2}_{\text{Phần được đọc (đóng góp học task mới)}}
-+
-\underbrace{\| \Pi_\perp D_i(I) \Delta \mathbf{v}_i \|_2^2}_{\text{Phần không được đọc (trôi ngầm, gây quên task cũ)}}.
+\|h\|^2=\|\Pi_\parallel h\|^2+\|\Pi_\perp h\|^2,
+\qquad
+\Delta J_{I,Q}=e_l^\top h+O(\|\Delta v_i\|^2).
 \tag{2}
 $$
 
-Công thức (2) tóm gọn nguồn gốc của **Gap 1**: tín hiệu từ nhiệm vụ hiện tại chỉ kiểm soát số hạng thứ nhất. Số hạng thứ hai hoàn toàn vô hình với phần thưởng mới, nhưng vì $Z_v(I)$ là biểu diễn dùng chung, mọi năng lượng đổ vào $\Pi_\perp$ đều làm biến dạng đầu vào của những câu hỏi cũ từng đọc các hướng đó.
+Đẳng thức năng lượng là chính xác cho $h$. Khai triển reward giả định trơn cục bộ, giữ Text và đầu vào cố định. Thành phần song song có thể làm reward tăng hoặc giảm. Thành phần trực giao vô hình **ở bậc nhất đối với câu hỏi đang xét**. Khi $e_l=0$, mọi hướng đều vô hình ở bậc nhất và ta không tính phép chiếu.
 
-### 3.3. Vì sao Hiệu chuẩn Rollout Truyền thống Thất bại ở Nhánh Vision?
+**Phản ví dụ.** Câu hỏi mới dùng $z_1$, câu hỏi cũ dùng $z_2$. Hai dịch chuyển $(0,a,0)$ và $(0,0,a)$ có cùng năng lượng trực giao. Chỉ dịch chuyển thứ nhất chạm vào tọa độ mà câu hỏi cũ đọc. Ngay cả với nó, dấu thay đổi điểm cũ còn phụ thuộc cách đọc và chiều dịch chuyển. Vì vậy E1 đo riêng drift và hành vi, E3 kiểm tra khả năng dự báo quên của độ nhạy biểu diễn.
 
-Từ (1) và (2), ta giải thích được ba hiện tượng làm hỏng phép chọn ticket Vision truyền thống — đồng thời lý giải vì sao đóng băng ViT thường thắng cập nhật ngây thơ.
+### 3.3. Gap 2 — Một gradient yếu có nhiều nguyên nhân
 
-**1. Nghịch lý "gradient nhỏ nhưng drift mạnh" dưới bộ tối ưu thích nghi.** Ở mỗi bước huấn luyện, gradient thực tế trên minibatch của một tọa độ tham số $k$ dao động quanh kỳ vọng $\mu_k$ với phương sai bước $\sigma_k^2$. Đặt tỷ số tín hiệu trên tổng momen bậc hai (step-level SNR) là:
+**Mô hình cục bộ.** Xét một tọa độ có tín hiệu cập nhật $g_n$ theo chiều tăng mục tiêu, trung bình $\mu$, phương sai $\sigma^2$, độc lập qua $N$ bước. Đặt
 
 $$
-\rho_k = \frac{\mu_k^2}{\mu_k^2 + \sigma_k^2} \in [0, 1).
+s^2=\mu^2+\sigma^2>0,\qquad \rho=\mu^2/s^2\in[0,1].
 \tag{3}
 $$
 
-Bộ tối ưu kiểu Adam chia gradient cho căn bậc hai của momen bậc hai $s_k = \sqrt{\mu_k^2 + \sigma_k^2}$ (Kingma and Ba, 2015). Trong mô hình momen dừng qua $N$ bước cập nhật với tốc độ học $\eta$ (chứng minh tại Phụ lục B.1, Eqs. (18)–(23)), mức cải thiện mục tiêu bậc nhất và bình phương độ dịch chuyển tham số kỳ vọng lần lượt là:
+Trong mô hình chuẩn hóa RMS cố định, bỏ qua quán tính, clipping, weight decay và số hạng ổn định, $\Delta=\eta\sum_{n=1}^N g_n/s$. Do kỳ vọng của tổng bằng $N\mu$ và phương sai bằng $N\sigma^2$,
 
 $$
-\underbrace{\mathbb{E}[\mu_k \Delta v_k^{(N)}] = \eta N |\mu_k| \sqrt{\rho_k}}_{\text{Lợi ích học mới (triệt tiêu khi }\rho_k \to 0\text{)}},
+\mathbb E[\mu\Delta]=\eta N|\mu|\sqrt{\rho},
 \qquad
-\underbrace{\mathbb{E}\big[(\Delta v_k^{(N)})^2\big] = \eta^2 \big( N^2 \rho_k + N(1 - \rho_k) \big)}_{\text{Độ dịch chuyển bình phương (neo ở sàn nhiễu }\eta^2 N\text{ khi }\rho_k \to 0\text{)}}.
+\mathbb E[\Delta^2]=\eta^2\big[N^2\rho+N(1-\rho)\big].
 \tag{4}
 $$
 
-Sự đối lập giữa hai vế của (4) là mấu chốt cơ học của bài báo. Khi tín hiệu truyền ngược về ViT yếu và lẫn nhiều nhiễu ($\rho_k \to 0$), vế trái tiến về $0$ (mô hình hầu như không học thêm được gì cho task mới), nhưng vế phải **không tiến về $0$** mà giữ nguyên ở sàn bước ngẫu nhiên $\eta^2 N > 0$. Dịch chuyển nhiễu này nhân với $D_i(I)$ bơm thẳng biến dạng vào số hạng trôi ngầm ở (2). Mở một nhóm Vision có $\rho_k$ thấp vì thế mang lại lợi ích gần không nhưng trả giá quên dương — tệ hơn hẳn việc đóng băng nhóm đó ($\Delta v_k = 0$).
+Khi $\rho\to0$ với $|\mu|$ bị chặn, lợi ích tuyến tính tiến về 0, còn bình phương dịch chuyển tiến về $\eta^2N$. Nếu **giả sử thêm** tổn thất cũ cục bộ là $a\Delta^2/2$ với $a>0$, lợi ích ròng trong mô hình này âm khi $\rho$ đủ nhỏ. Nếu $a=0$ thì kết luận đó không theo sau. Với gradient đồng nhất bằng 0, (3) không xác định và bộ tối ưu khởi tạo mới có thể đứng yên.
 
-**2. Pha loãng tín hiệu bởi các token suy luận thuần văn bản.** Vì sao $\sigma_k^2$ ở nhánh Vision lại bị thổi phồng? Trong một chuỗi suy luận dài $|y|$ token, phần lớn bước sinh là lập luận ngôn ngữ hoặc biến đổi ký hiệu trung gian ít phụ thuộc vào chi tiết ảnh. Khi lấy tổng đạo hàm trên toàn chuỗi, các token không nhạy ảnh đóng góp xấp xỉ $0$ vào kỳ vọng $\mu_k$ của ViT nhưng vẫn cộng thêm phương sai mẫu $\sigma_{k,\mathrm{txt}}^2$ vào $\sigma_k^2 = \sigma_{k,\mathrm{vis}}^2 + \sigma_{k,\mathrm{txt}}^2$. Hệ quả trực tiếp là $\rho_k$ ở (3) bị kéo tụt xuống và hướng gradient mẫu bị lệch khỏi hướng đọc ảnh thật.
+(4) minh họa khả năng dịch chuyển dù tín hiệu yếu. Adam có moment thay đổi theo thời gian. Phương sai giữa các bước, phụ thuộc giữa token và việc policy liên tục đổi có thể làm (4) sai về độ lớn. MATC không dùng $\eta^2N$ làm sàn rủi ro cho Adam thật.
 
-**3. Điểm mù bậc nhất đối với cả đặc trưng cần giữ lẫn đặc trưng cần học.** Ngay cả khi không có nhiễu ($\sigma_k^2 = 0$), tích $D_i(I)^\top \mathbf{e}_{l_0}(I, Q)$ tại đầu nhiệm vụ vẫn bằng $\mathbf{0}$ ở ba loại đơn vị Vision hoàn toàn khác nhau: (i) kênh dư thừa không làm đổi biểu diễn ($D_i = 0$); (ii) kênh mã hóa đặc trưng quan trọng của task cũ nhưng câu hỏi mới không hỏi tới ($D_i \neq 0$, trực giao với $\mathbf{e}_{l_0}$); và (iii) kênh có thể cung cấp chi tiết mới hữu ích nhưng LLM ở trạng thái đầu $l_0$ chưa biết chú ý tới ($D_i^\top \mathbf{e}_{l_0} = 0$, nhưng $D_i^\top \mathbf{e}_{l'} \neq 0$ sau khi LLM điều chỉnh cách đọc sang $l'$). Mọi phép chấm điểm chỉ nhìn gradient tại $(v_0, l_0)$ đều xếp ba loại đơn vị này ngang nhau (Mệnh đề 2, Phụ lục B.3), dẫn tới nguy cơ mở nhầm kênh của task cũ hoặc khóa vĩnh viễn kênh cần cho task mới.
+**Pha loãng theo token là giả thuyết.** Nếu $g=g_{\rm ảnh}+g_{\rm khác}$, phương sai có cả $2\operatorname{Cov}(g_{\rm ảnh},g_{\rm khác})$. Chỉ khi phần còn lại đóng góp ít cho trung bình nhưng làm tăng phương sai tổng thì việc giảm ảnh hưởng của nó mới có triển vọng. Trọng số ảnh có thể làm đổi cả trung bình lẫn phương sai. E2 đo hai đại lượng trên rollout độc lập và kiểm tra thứ hạng ngoài mẫu.
 
----
+### 3.4. Text-First có thể làm lộ tín hiệu nào?
 
-## 4. Phương pháp: Modality-Aware Ticket Calibration (MATC)
-
-Thiết kế của MATC bám sát chẩn đoán ở Mục 3: mỗi bước trong thuật toán được đặt ra để xử lý đúng một mắt xích suy biến đã chỉ ra, không đưa thêm mô-đun ngoại lai. Hình 1 tóm tắt quy trình bốn bước cho mỗi nhiệm vụ $t$:
-
-```text
-  Đầu task t (θ_{t-1})
-         │
-         ├──► [Bước 1: Nhánh Text]   Hiệu chuẩn toàn chuỗi ──► Chọn ticket Text S_t^L
-         │                           Huấn luyện ngắn T_0 bước trên S_t^L để cập nhật bộ đọc ảnh e_l
-         ▼
-  Trạng thái đọc mới (v^{(0)}, l^{(T_0)})
-         │
-         ├──► [Bước 2: Làm sạch]     Đo độ nhạy ảnh từng token δ_u ──► Gradient Vision khử pha loãng g^{vis}
-         │
-         ├──► [Bước 3: Chấm điểm V]  Lợi ích dự báo Gain_i  ──┐
-         │                           Chi phí kép Cost_i     ──┼──► Cổng chọn lọc an toàn ──► Ticket S_t^V
-         │                           (Fisher π + Jacobian Z)──┘    (tự co về ∅ nếu không có lợi ích ròng)
-         ▼
-  Huấn luyện chung (N_T - T_0 bước còn lại)
-         │
-         └──► Chỉ cập nhật S_t^V ∪ S_t^L (khóa tuyệt đối phần còn lại) ──► Lưu thống kê (Ω^π, Ω^Z), xóa dữ liệu
-```
-*Hình 1: Tổng quan quy trình MATC trên một nhiệm vụ $t$. Toàn bộ các bước huấn luyện $T_0$ ở đầu nhiệm vụ nằm trực tiếp trên quỹ đạo học thật (không tốn bước thử phải hủy bỏ). Suy luận cuối chuỗi dùng chung một mô hình duy nhất.*
-
-Dưới đây chúng tôi trình bày bốn thành phần cốt lõi theo thứ tự: làm sạch tín hiệu đọc ảnh (Mục 4.1), ước lượng lợi ích học (Mục 4.2), ước lượng chi phí can nhiễu không replay (Mục 4.3), và quy trình phân bổ phân tầng kèm cổng an toàn (Mục 4.4).
-
-### 4.1. Khử Pha loãng Tín hiệu Thị giác ở Cấp Token
-
-Thành phần này giải quyết sự pha loãng phương sai ở Mục 3.3 bằng cách tách riêng những vị trí token thực sự sử dụng thông tin từ ảnh khi hiệu chuẩn nhánh Vision.
-
-**Đo mức phụ thuộc ảnh của từng token trả lời.** Trên một chuỗi trả lời mẫu $y_{ms}$ đã sinh cho câu hỏi $m$ (gồm ảnh $I_m$ và truy vấn $Q_m$), một token $y_{msu}$ thực sự dựa vào chi tiết không gian trong ảnh nếu xác suất sinh của nó thay đổi rõ khi ta xóa cấu trúc chi tiết của biểu diễn ảnh. Gọi $\bar{Z}_v(I_m)$ là biểu diễn ảnh đã làm phẳng không gian (thay mỗi token ảnh bằng vector trung bình của các token ảnh trong cùng mẫu đó để giữ nguyên độ dài chuỗi, vị trí và thang biên độ). Độ nhạy thị giác của token $u$ được đo bằng một lượt lan truyền xuôi không cần đạo hàm:
+**Mệnh đề có điều kiện.** Giữ ViT và phân phối câu hỏi cố định. Với $p_i(l)=\nabla_{v_i}J_t(v_0,l)$, sau $T_0$ bước chỉ học Text ta có
 
 $$
-\delta_{msu}
-=
-\Big|
-\log \pi_\theta\big(y_{msu} \mid Z_v(I_m), Q_m, y_{ms,<u}\big)
--
-\log \pi_\theta\big(y_{msu} \mid \bar{Z}_v(I_m), Q_m, y_{ms,<u}\big)
-\Big|.
+p_i(l_*)-p_i(l_0)
+=\mathbb E\big[D_i^\top(e_{l_*}-e_{l_0})\big].
+\tag{4a}
+$$
+
+Đây là hiệu của hai lần áp dụng (1). Nếu $p_i(l_0)=0$, tín hiệu kỳ vọng mới khác 0 khi và chỉ khi vế phải khác 0. Nếu $p_i(l_0)$ nhỏ, chuẩn mới ít nhất bằng chuẩn vế phải trừ $\|p_i(l_0)\|$. Điều kiện liên quan đến **đúng hướng** mà nhóm Vision điều khiển. Text học định dạng trả lời tốt hơn vẫn có thể để vế phải bằng 0.
+
+Ví dụ cục bộ $J=\tfrac12+a l+b l v$ gần $(0,0)$ minh họa hai trường hợp. Nếu $ab\ne0$, một bước tăng theo gradient Text cho $l_*=\eta a$ và gradient Vision mới bằng $\eta ab$. Nếu $a=0$, cả hai gradient tại gốc bằng 0 dù $b\ne0$. Chọn đúng cặp cũng chưa tạo được bước đi nếu không có nguồn tín hiệu khác.
+
+Các nhóm có cùng gradient kỳ vọng ban đầu có thể khác nhau về phân phối gradient mẫu, lịch sử và giá trị sau thích nghi. Mệnh đề chỉ nói về gradient kỳ vọng. Nó không bảo đảm Text-First tìm được đối tác thích hợp, gradient có trọng số sẽ tăng hay cả hai nhánh sẽ học tốt khi cùng mở. Đó là lý do cần xác nhận trực tiếp.
+
+<a id="matc"></a>
+## 4. MATC — Từ tín hiệu hiệu chuẩn đến quyết định mở ViT
+
+### 4.1. Quy trình cho một nhiệm vụ
+
+| Thời điểm | Quyết định | Thông tin được dùng |
+|---|---|---|
+| Trước khi học | Chọn ticket Text $L$, khóa ViT, học thật $T_0$ bước | Gradient gốc và độ nhạy hành vi cũ |
+| Sau $T_0$ bước | Từ cùng checkpoint $\theta_*=(v_0,l_*)$, đề cử tối đa hai ticket Vision | Bước dự kiến theo loss gốc, tín hiệu token ảnh và hai loại độ nhạy lịch sử |
+| Sau $H$ bước học thử | So từng ticket với tiếp tục chỉ học $L$ | Điểm đáp án mới trên cụm ảnh chưa dùng để đề cử hoặc học thử |
+| Sau khi chọn | Giữ checkpoint thắng, tiếp tục học với mask cố định rồi cập nhật thống kê | Dữ liệu của nhiệm vụ hiện tại |
+
+Ngân sách $K_L,K_V$ là số trọng số tối đa được mở. Có thể dùng ít hơn. Các nhóm trong mỗi nhánh rời nhau, chi phí $c_g$ bằng số trọng số thực. Dùng các bó kênh MLP trong cấu hình chính để có thể thay nhóm với chi phí gần bằng nhau. Mở rộng không gian tham số và đối chứng chỉ mở giao diện được xét riêng.
+
+**Tách bước học, điểm đề cử và lợi ích thực.** Bước optimizer luôn sinh từ loss train gốc. Một batch độc lập đo xem bước ấy có đi theo chiều giảm loss gốc và có phù hợp với tín hiệu từ token nhạy ảnh không. Verifier trên tập xác nhận quyết định lợi ích tăng thêm của cả ticket. Chặng Text-First được giữ lại trên mọi nhánh.
+
+### 4.2. Độ nhạy của token là tín hiệu đề cử
+
+Giữ câu hỏi và tiền tố chuỗi sinh cố định. Với câu hỏi $m$, câu trả lời $s$ và token $u$, thay các token ảnh của từng ảnh bằng trung bình không gian của chính ảnh đó, riêng ở mỗi đường cấp đặc trưng. Ký hiệu kết quả là $\bar Z_m$. Tính ở trạng thái hiệu chuẩn, không truyền gradient qua phép đo,
+
+$$
+\delta_{msu}=
+\left|\log\pi(y_{msu}\mid Z_m,Q_m,y_{ms,<u})
+-\log\pi(y_{msu}\mid\bar Z_m,Q_m,y_{ms,<u})\right|.
 \tag{5}
 $$
 
-Giá trị $\delta_{msu}$ gần $0$ cho biết bước sinh đó chỉ dựa vào ngữ cảnh văn bản phía trước; giá trị lớn chỉ ra thời điểm bộ giải mã thực sự truy xuất bằng chứng từ ảnh.
+Đại lượng này đo độ nhạy với việc xóa cấu trúc không gian. Một token dùng màu trung bình vẫn có thể có $\delta=0$. Giá trị lớn cũng có thể do đầu vào sau can thiệp nằm ngoài phân phối. E2 so với tráo ảnh tương thích về số token và tráo trọng số trong chuỗi. Không suy ra nhãn thị giác từ đáp án hay luật riêng của từng task.
 
-**Tập trung gradient hiệu chuẩn Vision vào các bước đọc ảnh.** Từ $\delta_{msu}$, ta gán trọng số chuẩn hóa $w_{msu}^{\mathrm{vis}} \ge 0$ (sao cho trung bình các trọng số hợp lệ trong câu hỏi $m$ bằng $1$; công thức làm trơn và cắt ngưỡng cụ thể nêu tại Phụ lục C.1, Eq. (25)). Khi đo tín hiệu hiệu chuẩn cho đơn vị Vision $i$ trên câu hỏi $m$, ta thay tổng loss đồng đều bằng tổng có trọng số thị giác:
+Đặt $x_m=(I_m,Q_m)$, $\ell_{msu}(\theta)=\log\pi_\theta(y_{msu}\mid x_m,y_{ms,<u})$. Với GRPO, dùng tỷ số xác suất từng token so với policy sinh rollout $\theta_{\rm old}$,
 
 $$
-\mathbf{g}_{mi}^{\mathrm{vis}}
-=
-\nabla_{\mathbf{v}_i}
-\left(
-\frac{1}{Z_m}
-\sum_{s=1}^G \sum_{u=1}^{|y_{ms}|}
-w_{msu}^{\mathrm{vis}} \, \ell_{msu}(\theta)
-\right),
+\tau_{msu}(\theta)=\exp\big(\ell_{msu}(\theta)-\ell_{msu}(\theta_{\rm old})\big),
+\qquad w^0_{msu}=1,\quad w^w_{msu}=\operatorname{stopgrad}(w_{msu}).
 \tag{6}
 $$
 
-trong đó $\ell_{msu}$ là loss RLVR tại token $u$ và $Z_m = \sum_s |y_{ms}|$ là tổng số token trả lời hợp lệ. Với nhánh Text, ta giữ nguyên gradient chuẩn không trọng số ($w \equiv 1$, ký hiệu $\mathbf{g}_{mj}^{\mathrm{txt}}$) vì LLM chịu trách nhiệm học cả lập luận ngôn ngữ lẫn quy ước định dạng đáp án.
+$w$ là độ nhạy (5) được chặn và chuẩn hóa trong từng nhóm câu hỏi theo (20). Khi chấm Vis, nhân $w^w$ vào đóng góp của từng token trước khi cộng loss theo (19). Khi tính bước thử của optimizer, học thật và học xác nhận, luôn dùng $w^0$. V7 chuyển từ tỷ số cấp chuỗi sang tỷ số token để đặt MATC và các đối chứng của ICML trên cùng GRPO.
 
-### 4.2. Định lượng Lợi ích Thích nghi từ Động lực Bộ tối ưu
+### 4.3. Tính Gain có dấu trên bước mà optimizer thực sự sẽ dùng
 
-Một đơn vị tham số có đạo hàm lớn so với thang bước đi của bộ tối ưu hứa hẹn giảm loss nhiệm vụ hiện tại nhiều hơn. Thay vì xếp hạng bằng chuẩn gradient thô, chúng tôi đưa cả độ biến thiên giữa các câu hỏi và phép chuẩn hóa tọa độ của Adam vào điểm lợi ích (tương tự khung dự báo cục bộ của IAT+, mở rộng với hiệu chỉnh độ chệch cho chế độ SNR thấp của Vision).
+Ở mỗi lần hiệu chuẩn, tách cụm ảnh thành hai phần độc lập $A,B$ tại cùng $\theta$. Mỗi phần gồm $R$ minibatch, giữ cùng quy tắc sinh, kích thước batch, cách gom chuỗi và chuẩn hóa advantage như khi train. Không chia các câu trả lời của cùng câu hỏi sang hai phần. Mỗi bước thử dùng bản sao của cùng trạng thái optimizer đầu chặng, không nối các bước trong lúc hiệu chuẩn.
 
-**Ước lượng momen gradient của minibatch huấn luyện.** Xét một đơn vị ứng viên bất kỳ $g$ (thuộc Vision với gradient $\mathbf{g}_{mg}^{\mathrm{vis}}$ hoặc thuộc Text với $\mathbf{g}_{mg}^{\mathrm{txt}}$) có $c_g$ tọa độ. Từ $n_{\mathrm{cal}}$ câu hỏi hiệu chuẩn, trung bình mẫu $\hat{\mu}_{gk}$ và phương sai mẫu $\hat{\sigma}_{gk}^2$ theo từng tọa độ $k \in \{1, \dots, c_g\}$ cho biết tín hiệu điển hình và mức dao động giữa các câu hỏi (công thức mẫu tại Phụ lục C.1, Eq. (26)). Vì mỗi bước huấn luyện thực tế lấy trung bình trên $n_{\mathrm{batch}}$ câu hỏi, bình phương gradient kỳ vọng của một minibatch huấn luyện và hệ số chia bước đi kiểu Adam của tọa độ $k$ được ước lượng bởi:
+Gọi $g_{Xr,g}^{q}=\nabla_g\mathcal L^q_{Xr}(\theta)$ với $X\in\{A,B\}$. Gọi $u$ là thay đổi trọng số do optimizer đề xuất từ loss gốc trên mỗi batch.
 
 $$
-\hat{v}_{gk} = \hat{\mu}_{gk}^2 + \frac{\hat{\sigma}_{gk}^2}{n_{\mathrm{batch}}},
-\qquad
-d_{gk} = \sqrt{\hat{v}_{gk}} + \epsilon_A,
+u_{Xr,g}=\operatorname{Step}_{g}(\theta,\mathrm{state},g_{Xr}^{0}),\qquad
+\bar u_{X,g}=R^{-1}\sum_r u_{Xr,g},\qquad
+\bar g_{X,g}^q=R^{-1}\sum_r g_{Xr,g}^q .
 \tag{7}
 $$
 
-với hằng số ổn định số $\epsilon_A > 0$.
+Step trả về trọng số sau trừ trước, gồm learning rate, moment, phép chặn và quy tắc decay thực. Dùng cùng learning rate dương ở bước đầu, khởi tạo Adam mới ở đầu mỗi chặng. Nếu gradient bằng 0, giữ nguyên quan sát đó. Nếu có global clipping phụ thuộc mask, phải tính lại bước cho toàn ticket đã đề cử hoặc dùng clipping theo nhóm thống nhất trong cả hiệu chuẩn và train. Không dùng bước tính với một mask để tuyên bố đúng cho mọi mask.
 
-**Khử độ chệch dương để không chấm điểm nhầm cho nhiễu thuần túy.** Khi tín hiệu thật $\mu_{gk} = 0$, bình phương trung bình mẫu $\hat{\mu}_{gk}^2$ vẫn dương trung bình một lượng $\sigma_{gk}^2 / n_{\mathrm{cal}}$. Ở nhánh Vision nơi nhiều kênh có tín hiệu thật gần $0$, sai số dương này dễ đánh lừa bộ chọn mở nhầm kênh nhiễu. Do đó, ở tử số đo phần lợi ích có hướng thật sự theo vế trái của (4), chúng tôi dùng ước lượng bình phương kỳ vọng đã khử chệch:
+Điểm theo một chiều và điểm đối xứng là
 
 $$
-\hat{\mu}_{gk, +}^2 = \max\!\left\{ 0,\; \hat{\mu}_{gk}^2 - \frac{\hat{\sigma}_{gk}^2}{n_{\mathrm{cal}}} \right\}.
+a_g^q(A,B)=-\frac{\langle\bar g_{B,g}^{q},\bar u_{A,g}\rangle}{c_g},
+\qquad
+S_g^q=\tfrac12\big[a_g^q(A,B)+a_g^q(B,A)\big].
 \tag{8}
 $$
 
-**Điểm lợi ích thích nghi trên chân trời $N$ bước.** Nhân mức giảm mục tiêu kỳ vọng một bước với số bước cập nhật dự kiến $N$ dành cho đơn vị đó và tính trung bình trên mỗi tham số trong đơn vị $g$ (để so sánh công bằng các đơn vị có kích thước $c_g$ khác nhau), ta thu được điểm lợi ích:
-
 $$
-\mathrm{Gain}_g(N)
-=
-\frac{\eta N}{c_g}
-\sum_{k=1}^{c_g}
-\frac{\hat{\mu}_{gk, +}^2}{d_{gk}}.
+\mathrm{Gain}_g=S_g^0,\qquad
+\mathrm{Vis}_i=S_i^w\quad (i\in\mathrm{Vision}),\qquad
+\widehat d_{gk}^{\,2}=\frac{1}{2R}\sum_{X,r}u_{Xr,gk}^{\,2}.
 \tag{9}
 $$
 
-Nếu một đơn vị chỉ chứa nhiễu dao động quanh $0$, $\hat{\mu}_{gk, +}^2 = 0$ kéo $\mathrm{Gain}_g(N) = 0$ ngay lập tức, ngăn không cho nhiễu đi vào danh sách ứng viên có ích. Cơ sở giảm hàm mục tiêu cục bộ dưới điều kiện trơn được nêu tại Phụ lục B.2.
+**Gain** đo mức giảm tuyến tính của surrogate gốc trên batch độc lập. **Vis** đo độ phù hợp của cùng bước đó với surrogate nhạy ảnh. **Dịch chuyển** được ước lượng trực tiếp bằng bình phương bước gốc. Cả ba đều là đại lượng một bước. Nếu mọi bước gốc $u_{Xr,g}$ bằng 0, cả Gain lẫn Vis đều bằng 0. Khi đó việc đổi trọng số token ở phía chấm điểm không tự tạo ra một bước học khả thi. Không nhân điểm cục bộ với số bước còn lại rồi xem đó là dự báo reward dài hạn.
 
-### 4.3. Chi phí Rủi ro Đa phương thức không cần Replay
-
-Điểm $\mathrm{Gain}_g$ chỉ cho biết đơn vị $g$ giúp ích bao nhiêu cho nhiệm vụ hiện tại, hoàn toàn chưa cho biết cập nhật nó sẽ phá hỏng các nhiệm vụ cũ đến mức nào. Để ước lượng rủi ro quên mà không cần lưu dữ liệu cũ, ta kết hợp độ nhạy tích lũy từ quá khứ với độ dịch chuyển tham số dự kiến.
-
-**Độ nhạy hành vi chính sách (cho cả Vision và Text).** Khi kết thúc mỗi nhiệm vụ $s$ ở trọng số $\theta_s$, ta lấy mẫu các câu trả lời từ chính sách $\pi_{\theta_s}$ trên dữ liệu $\mathcal{D}_s$ và đo độ nhạy đường chéo Fisher của log-xác suất chuỗi đối với từng tọa độ tham số $\theta_\alpha$. Tổng tích lũy qua các nhiệm vụ đã học trước nhiệm vụ $t$ là:
+**Mệnh đề về nhiễu.** Cố định nhóm, checkpoint và trạng thái optimizer trước khi quan sát $A,B$. Nếu hai phần độc lập, cùng phân phối và có moment hữu hạn, ta có
 
 $$
-\Omega_{t, \alpha}^\pi
-=
-\sum_{s < t}
-\mathbb{E}_{(I, Q) \sim \mathcal{D}_s,\, Y \sim \pi_{\theta_s}}
-\left[
-\left( \frac{\partial}{\partial \theta_\alpha} \log \pi_{\theta_s}(Y \mid I, Q) \right)^2
-\right].
+\mathbb E[S_g^q]=-\frac{1}{c_g}\langle\mathbb E[g_g^q],\mathbb E[u_g]\rangle .
+\tag{9a}
+$$
+
+Nếu gradient gốc có trung bình 0, kỳ vọng của Gain bằng 0 ngay cả khi optimizer phi tuyến hoặc các tọa độ tương quan. Không cần giả định độc lập giữa tọa độ. Điều này không áp dụng tự động cho Vis khi chỉ gradient gốc có trung bình 0. Giữ nguyên dấu khi cộng theo nhóm. Việc chọn điểm lớn nhất trong nhiều nhóm vẫn có thể ưu tiên nhiễu. Do đó, **Gain dương không cấp quyền mở Vision**.
+
+### 4.4. Đưa rủi ro quên vào khâu đề cử
+
+Trước khi rời nhiệm vụ $s$, lấy mẫu trên dữ liệu còn được phép dùng, kể cả với các nhóm chưa mở. Với tọa độ $k$ trong nhóm $g$, lưu độ nhạy hành vi tích lũy
+
+$$
+\Omega_{t,gk}^{\pi}=\sum_{s<t}\mathbb E_{(I,Q)\sim\mathcal D_s,\,Y\sim\pi_{\theta_s}}
+\left[(\partial_{\theta_{gk}}\log\pi_{\theta_s}(Y\mid I,Q))^2\right].
 \tag{10}
 $$
 
-Đại lượng $\Omega_{t, \alpha}^\pi$ phạt nặng những tọa độ mà chỉ một dịch chuyển nhỏ cũng làm đổi mạnh phân phối câu trả lời của các nhiệm vụ đã hoàn thành, tương tự nguyên lý Fisher trong EWC (Kirkpatrick et al., 2017).
-
-**Độ nhạy hình học của biểu diễn ảnh (riêng cho Vision để xóa điểm mù đọc ảnh).** Như đã phân tích ở Mục 3.3, $\Omega_{t, \alpha}^\pi$ chỉ thấy những đặc trưng ảnh mà các câu hỏi cũ *đã trực tiếp khai thác qua chuỗi trả lời*; hơn nữa ở ngay nhiệm vụ đầu tiên ($t = 1$), $\Omega_{1}^\pi = 0$ nên mô hình chưa có rào chắn nào ngăn việc phá vỡ các đặc trưng thị giác tiền huấn luyện chưa dùng tới. Để đo trực tiếp mức độ một đơn vị Vision $i$ làm xê dịch không gian biểu diễn ảnh chuẩn hóa $\widetilde{Z}_v(I)$ trên mọi hướng (kể cả hướng không được LLM đọc), ta tích lũy năng lượng chuẩn Frobenius trung bình trên mỗi tham số của Jacobian biểu diễn:
+Với nhóm Vision $i$, lưu thêm độ nhạy của biểu diễn ảnh đã chuẩn hóa $\widetilde Z$. Ký hiệu $\widetilde D_i=\partial\operatorname{vec}(\widetilde Z)/\partial v_i$.
 
 $$
-\Omega_{t, i}^Z
-=
-\gamma_0 F_{0, i}^Z + \sum_{s < t} F_{s, i}^Z,
-\qquad
-F_{s, i}^Z
-=
-\frac{1}{c_i}
-\mathbb{E}_{I \sim \mathcal{D}_s}
-\big\| \widetilde{D}_i(I) \big\|_F^2.
+F_{s,i}^Z=\frac1{c_i}\mathbb E_{I\sim\mathcal D_s}
+\|\widetilde D_i(I)\|_F^2,\qquad
+\Omega_{t,i}^Z=\gamma_0 F_{0,i}^Z+\sum_{s<t} F_{s,i}^Z .
 \tag{11}
 $$
 
-Ở đây $F_{0, i}^Z$ (với trọng số neo tiền huấn luyện $\gamma_0 \ge 0$) đo độ nhạy của bộ mã hóa gốc trước khi học, và $F_{s, i}^Z$ đo tại cuối mỗi nhiệm vụ $s$. Điểm then chốt về triển khai là **ta không bao giờ phải lập ma trận Jacobian $\widetilde{D}_i(I)$ kích thước lớn hay chạy lan truyền qua LLM**: nhờ đồng nhất thức vết Hutchinson với vector chiếu ngẫu nhiên Rademacher $\mathbf{u} \in \{\pm 1\}^{M d_Z}$, $F_{s, i}^Z$ được ước lượng không chệch chỉ bằng các lượt lan truyền gọn nhẹ bên trong riêng ViT (chi tiết thuật toán và dung lượng lưu trữ chỉ một số thực mỗi kênh tại Phụ lục C.2, Eqs. (27)–(29)).
+$F_{0,i}^Z$ được đo trước khi học nhiệm vụ đầu, chỉ trên ảnh train của nhiệm vụ ấy. Nó phản ánh độ nhạy của mô hình ban đầu trên các ảnh này, không đại diện cho toàn bộ dữ liệu tiền huấn luyện. Đặt $\gamma_0=0$ nếu bỏ neo. Phụ lục C nêu cách đo mà không lập toàn bộ Jacobian.
 
-**Ghép độ nhạy với dự báo dịch chuyển thành chi phí can nhiễu.** Trước khi huấn luyện, độ dịch chuyển thực tế $\Delta_{gk}(N)$ sau $N$ bước chưa xảy ra, nhưng vế phải của (4) cho phép dự báo bình phương dịch chuyển kỳ vọng $\widehat{\Delta^2}_{gk}(N)$ từ thống kê hiệu chuẩn (bản mở rộng có tính tới quán tính Adam và sai số ước lượng trung bình được suy dẫn tại Phụ lục C.3, Eq. (30)). Chi phí rủi ro trung bình trên một tham số của đơn vị Text $j \in \mathcal{P}_L$ và đơn vị Vision $i \in \mathcal{P}_V$ lần lượt là:
+Với $\Omega^Z=0$ cho Text, ước lượng chi phí trên mỗi tham số là
 
 $$
-\mathrm{Cost}_j^L(N)
-=
-\frac{1}{2 c_j} \sum_{k=1}^{c_j} \Omega_{t, jk}^\pi \, \widehat{\Delta^2}_{jk}(N),
-\qquad
-\mathrm{Cost}_i^V(N)
-=
-\frac{1}{2 c_i} \sum_{k=1}^{c_i} \big( \Omega_{t, ik}^\pi + \gamma_Z \Omega_{t, i}^Z \big) \, \widehat{\Delta^2}_{ik}(N),
+C_g=\frac{1}{2c_g}\sum_{k=1}^{c_g}
+\left(\Omega_{t,gk}^{\pi}+
+\mathbf1_{g\in\mathcal P_V}\gamma_Z\Omega_{t,g}^Z\right)
+\widehat d_{gk}^{\,2}.
 \tag{12}
 $$
 
-với hệ số cân bằng biểu diễn $\gamma_Z > 0$. Ở đơn vị Vision có SNR thấp, dù $\mathrm{Gain}_i(N) \approx 0$, sàn dịch chuyển nhiễu $\widehat{\Delta^2}_{ik}(N) \ge \eta^2 N$ kết hợp với $\Omega_{t, i}^Z$ vẫn tạo ra $\mathrm{Cost}_i^V(N)$ dương rõ rệt — chặn đứng các kênh gây trôi biểu diễn vô ích.
+$\Omega^\pi$ phản ánh độ nhạy của phân phối trả lời cũ. $\Omega^Z$ bổ sung độ nhạy ảnh theo mọi hướng, kể cả hướng từng ít được hỏi. Nó không cô lập riêng phần trực giao trong (2). Một nhóm rất nhạy vẫn có thể được cập nhật theo hướng vô hại. Cộng chi phí từng nhóm cũng bỏ qua triệt tiêu hoặc cộng hưởng liên nhóm. Vì vậy **Cost là chỉ dấu cần kiểm chứng**, không phải đơn vị điểm quên. E3 so nó với độ lớn bước đơn thuần và với chỉ dùng $\Omega^\pi$.
 
-### 4.4. Lịch Phân bổ Phân tầng và Cổng Chọn lọc An toàn
+### 4.5. Xếp hạng để đề cử, so điểm đáp án với chỉ Text để quyết định
 
-Thành phần cuối cùng giải quyết sự lệch thang giữa hai nhánh và điểm mù khi LLM đầu nhiệm vụ chưa kịp điều chỉnh cách đọc ảnh, đồng thời đảm bảo mô hình tự động đóng băng ViT khi việc mở ViT không mang lại lợi ích ròng.
-
-**Bước 1 — Mở nhánh Text trước một chặng ngắn ($T_0$ bước) để làm sắc bộ đọc ảnh.** Tại đầu nhiệm vụ $t$ với tổng ngân sách $N_T$ bước cập nhật, ta giữ ViT đóng băng, hiệu chuẩn nhánh Text tại $\theta_{t-1}$ và chọn ticket ngôn ngữ $\mathcal{S}_t^L$ dưới giới hạn dung lượng $K_{t, L}$ bằng cách cân bằng $\mathrm{Gain}_j^L(N_T)$ với $\mathrm{Cost}_j^L(N_T)$. Sau đó, mô hình **huấn luyện thật** trên $\mathcal{S}_t^L$ trong $T_0$ bước đầu tiên ($0 < T_0 \ll N_T$). Quãng ngắn này nằm ngay trên quỹ đạo huấn luyện chính thức — không có bước cập nhật nào bị vứt bỏ — giúp LLM làm quen với định dạng nhiệm vụ mới và dịch chuyển bộ lọc đọc ảnh từ $\mathbf{e}_{l^{(0)}}$ sang $\mathbf{e}_{l^{(T_0)}}$, đánh thức tín hiệu gradient cho những kênh thị giác tiềm ẩn $\mathcal{G}_{\mathrm{latent}}$ từng bị khuất ở đầu nhiệm vụ.
-
-**Bước 2 — Chấm điểm chuẩn hóa nội bộ nhánh Vision và lọc qua Cổng an toàn.** Tại trạng thái $(v^{(0)}, l^{(T_0)})$ với $N_V = N_T - T_0$ bước còn lại, ta chạy hiệu chuẩn khử pha loãng theo Mục 4.1 để tính $\mathrm{Gain}_i^V(N_V)$ và $\mathrm{Cost}_i^V(N_V)$ cho các kênh Vision tự do. Để loại bỏ hoàn toàn sự chênh lệch biên độ tuyệt đối giữa đạo hàm của ViT và đạo hàm của LLM, điểm lợi ích và chi phí được chuẩn hóa bằng trung vị dương *ngay trong nội bộ nhánh Vision* ($\widetilde{\mathrm{Gain}}_i^V = \mathrm{Gain}_i^V / \operatorname{med}_+(\mathrm{Gain}^V)$, $\widetilde{\mathrm{Cost}}_i^V = \mathrm{Cost}_i^V / \operatorname{med}_+(\mathrm{Cost}^V)$), tạo thành điểm hiệu quả ròng:
+**Đề cử trong từng nhánh.** Gọi $P_g^0=\mathrm{Gain}_g$, $P_g^w=\mathrm{Vis}_g$. Với $m_+(x)$ là trung vị các phần tử dương trong tập nhóm còn tự do của cùng nhánh $M$, dùng
 
 $$
-\mathrm{Score}_i^V
-=
-\widetilde{\mathrm{Gain}}_i^V - \lambda_V \widetilde{\mathrm{Cost}}_i^V,
+R_g^q=\frac{P_g^q}{m_+(P^q)}
+-\lambda_M\frac{C_g}{m_+(C)} .
 \tag{13}
 $$
 
-với hệ số phạt rủi ro $\lambda_V > 0$. Thay vì ép buộc phải lấp đầy hạn ngạch tham số Vision ở mọi nhiệm vụ, MATC đưa từng kênh qua **Cổng chọn lọc an toàn (*Safe Selective Gate*)**:
+Nếu toàn bộ chi phí bằng 0, bỏ số hạng chi phí. Nếu không có $P_g^q>0$, danh sách tương ứng rỗng. Với các nhóm có $P_g^q>0$, xếp giảm theo $R_g^q$ và lấy lần lượt nếu còn chỗ trong trần tổng và trần tầng. Khóa thứ tự giải hòa trước. Đây là quy tắc tham lam, không khẳng định tối ưu khi nhóm có kích thước khác nhau.
+
+- **Text** dùng $q=0$ tại đầu nhiệm vụ. Học $T_0$ bước trên ticket $L$ đã chọn. Nếu $L$ rỗng, giữ checkpoint gốc, ghi chặng Text không hoạt động và hiệu chuẩn Vision tại đó.
+- **Vision** chấm lại ở $\theta_*$. Một danh sách lấy từ Gain, một từ Vis. Bỏ danh sách rỗng và gộp mask trùng. Giữ cùng $L$ cho mọi thí nghiệm so sánh sau chặng Text. Danh sách Gain cho phép xét cả các ứng viên mà phép can thiệp ảnh bỏ sót.
+
+Chuẩn hóa riêng làm mất thang tuyệt đối. Nhân mọi Gain dương với $10^{-9}$ không làm đổi thứ hạng hay điểm chuẩn hóa. **(13) chỉ trả lời nên thử vùng nào.**
+
+**Xác nhận so với đóng băng ViT.** Trước khi xem tập xác nhận, khóa $M\le2$ ticket Vision khác rỗng. Từ cùng $\theta_*$ và trạng thái optimizer mới, chạy $H$ bước loss gốc trên từng $L\cup V_m$ và trên $L$ đơn thuần. Dùng cùng lịch prompt, sinh lại rollout theo từng policy. Nếu $M=0$, tiếp tục chỉ Text. Không dùng kết quả nhiệm vụ cũ ở bước này.
+
+Tại mỗi cụm ảnh mới độc lập $b$ trong tập xác nhận, tính $d_{bm}$ bằng điểm đáp án trung bình của ứng viên $m$ trừ điểm của nhánh chỉ Text. Không cộng điểm định dạng hoặc thưởng giữ hành vi vào $d_{bm}$. Mỗi cụm có trọng số bằng nhau và $d_{bm}\in[-1,1]$. Chọn trước biên giả thuyết $0\le\delta_{\rm open}<1$, mức tăng quan sát tối thiểu $\delta_{\rm obs}\ge\delta_{\rm open}$ và mức sai số $0<\alpha<1$. Đặt $x_{bm}=(d_{bm}-\delta_{\rm open})/(1+\delta_{\rm open})$. Dùng phép kiểm định trung bình bị chặn ở Phụ lục B,
 
 $$
-\mathcal{E}_t^V
-=
-\Big\{
-i \in \mathcal{F}_t^V \;:\;
-\mathrm{Gain}_i^V(N_V) > 0
-\;\text{ và }\;
-\mathrm{Score}_i^V > \tau_{\mathrm{gate}}
-\Big\},
+E_m=\frac1{|\mathcal B|}\sum_{\beta\in\mathcal B}
+\prod_{b=1}^n(1+\beta x_{bm}),\quad
+\mathcal B=\{1/4,1/2,3/4,1\},\qquad
+\mathcal A=\{m:E_m\ge M/\alpha,\ \bar d_m>\delta_{\rm obs}\}.
 \tag{14}
 $$
 
-trong đó $\mathcal{F}_t^V$ là tập các đơn vị Vision còn được phép phân bổ và $\tau_{\mathrm{gate}} \ge 0$ là ngưỡng an toàn. Ticket thị giác $\mathcal{S}_t^V$ chỉ lấy các đơn vị có $\mathrm{Score}_i^V$ cao nhất bên trong tập đạt chuẩn $\mathcal{E}_t^V$ cho tới khi chạm trần dung lượng $K_{t, V}$ (chi tiết bộ giải quy hoạch và hạn ngạch theo từng tầng tại Phụ lục D.1).
+Ở đây $\bar d_m=n^{-1}\sum_b d_{bm}$. Ngưỡng $\delta_{\rm obs}$ chỉ áp dụng cho chênh lệch mẫu. Nếu $\mathcal A$ rỗng, giữ checkpoint chỉ Text. Nếu có nhiều phương án qua cổng, giữ các phương án cách $\max_{m\in\mathcal A}\bar d_m$ không quá $\delta_L$ rồi lấy phương án có tổng $\sum_{g\in V_m}c_g C_g$ thấp nhất. Giải hòa theo điểm đáp án rồi thứ tự đã khóa. Giữ nguyên trạng thái optimizer của phương án thắng và học tiếp số bước còn lại.
 
-*Tính chất tự co về `Frozen-ViT`:* Trên những nhiệm vụ thuần suy luận ký hiệu hoặc khi biểu diễn ViT gốc đã hoàn toàn đủ dùng, lợi ích khử chệch của các kênh Vision không vượt qua được chi phí trôi biểu diễn ($\mathcal{E}_t^V = \emptyset$), kéo theo $\mathcal{S}_t^V = \emptyset$. Nhờ vậy, đóng băng ViT trở thành một nghiệm biên tự nhiên của MATC thay vì một quy tắc áp đặt cứng cho mọi nhiệm vụ. (Trường hợp ngoại lệ khi cả hai nhánh khóa lẫn nhau ngay từ bước đầu được giải quyết bằng phép thăm dò đối tác tuyến tính tại Phụ lục E).
+**Bảo đảm có giới hạn.** Gọi mở nhầm là chọn một ứng viên mà mức tăng điểm đáp án kỳ vọng trên nhiệm vụ mới so với chỉ Text tại bước $H$ không vượt $\delta_{\rm open}$. Theo các giả thiết độc lập ở Phụ lục B, xác suất mở nhầm trong một lần quyết định không quá $\alpha$. Không có bảo đảm về mức quên, về cuối nhiệm vụ hoặc về việc luôn đóng ViT trên tác vụ ký hiệu. Cổng có thể bỏ sót ticket đem lại lợi ích muộn hoặc chủ yếu giúp giữ kiến thức cũ. E3 đo cả hai loại bỏ sót.
 
-**Bước 3 — Huấn luyện thưa đồng thời và lưu thống kê cuối nhiệm vụ.** Trong $N_V$ bước còn lại, mô hình tối ưu mục tiêu RLVR trên hợp ticket $\mathcal{S}_t^V \cup \mathcal{S}_t^L$. Mọi tọa độ ngoài ticket hiện hành bị triệt tiêu gradient và không chịu tác động của weight decay hay cập nhật momen bộ tối ưu, giữ nguyên giá trị bit so với thời điểm bị khóa (Phụ lục A.2). Kết thúc nhiệm vụ $t$, mô hình cập nhật $\Omega_{t+1}^\pi$ và $\Omega_{t+1}^Z$ trên dữ liệu $\mathcal{D}_t$ rồi giải phóng toàn bộ dữ liệu nhiệm vụ hiện tại.
+## 5. Pilot — Hai bất đối xứng có thực sự gặp nhau ở Vision?
 
----
+Ba thí nghiệm dùng chung checkpoint. E2 và E3 dùng chung thư viện ticket. Chạy chẩn đoán kể cả khi cổng MATC quyết định đóng ViT. Nếu chỉ đánh giá những nhóm đã được mở, ta sẽ không nhìn thấy chính các cơ hội bị bỏ sót.
 
-## 5. Thảo luận và Giới hạn (Discussion & Limitations)
+| Thí nghiệm | So sánh chính | Kết quả làm thay đổi hướng nghiên cứu |
+|---|---|---|
+| **E1 · Nguy cơ quên** | Vision-only và Text-only ở cùng mức học mới | ViT không gây quên thêm hoặc giao diện mới là thành phần nhạy nhất |
+| **E2 · Độ tin cậy của rollout** | Thứ hạng từ rollout và lợi ích học thực của từng nhánh | Chuẩn hóa, tăng rollout hoặc hiệu chuẩn lại sau Text đã đủ |
+| **E3 · Hậu quả của chọn sai** | Thiệt hại học mới và giữ kiến thức khi đổi từng nhánh | Các ticket gần như học ngang nhau nhưng khác đáng kể về quên, hoặc ngược lại |
 
-**Sự thống nhất giữa chẩn đoán và thiết kế.** MATC không ghép nối các thủ thuật rời rạc: cả bốn quyết định của phương pháp đều xuất phát từ phân rã giao diện $\nabla_{\mathbf{v}_i} J = \mathbb{E}[D_i^\top \mathbf{e}_l]$ dưới động lực cập nhật chuẩn hóa phương sai. Trọng số token $\delta_{msu}$ làm sạch ước lượng của $\mathbf{e}_l$; điểm $\mathrm{Gain}$ khử chệch ngăn bộ tối ưu biến nhiễu thành bước đi vô ích; năng lượng $\Omega^Z$ kiểm soát phần không gian của $D_i$ nằm trực giao với $\mathbf{e}_l$; và chặng khởi động `Text-First` cho phép $\mathbf{e}_l$ dịch chuyển tới vùng có ý nghĩa trước khi chốt quyền cập nhật trên $D_i$.
+<a id="benchmark"></a>
+### 5.1. Chọn bài thử từ cơ chế của MATC
 
-**Các giới hạn và điều kiện biên.** Phương pháp của chúng tôi vận hành dưới bốn giả định và giới hạn rõ ràng:
+**Benchmark chính** là chuỗi trong [Lai và cộng sự, ICML 2026, §4.1, Bảng 1 và Phụ lục A](https://raw.githubusercontent.com/mlresearch/v306/main/assets/lai26h/lai26h.pdf). Giữ nguyên chiều học và trọng số đều theo nhiệm vụ khi tổng hợp.
 
-1. *Ranh giới nhiệm vụ xác định:* MATC giả định biết thời điểm chuyển nhiệm vụ để thực hiện hiệu chuẩn, chốt mặt nạ ticket và thu thập thống kê độ nhạy $(\Omega^\pi, \Omega^Z)$ trước khi rời nhiệm vụ; thiết lập dòng dữ liệu trôi liên tục không ranh giới nằm ngoài phạm vi hiện tại.
-2. *Chi phí hiệu chuẩn bổ sung:* Việc sinh câu trả lời cho pha hiệu chuẩn, tính lượt lan truyền xuôi làm phẳng ảnh cho $\delta_{msu}$ và chạy ước lượng Rademacher cuối nhiệm vụ làm phát sinh thêm chi phí tính toán so với huấn luyện tuần tự không bảo vệ (phân tích độ phức tạp chi tiết tại Phụ lục C.2 và D.2).
-3. *Sự tương tác chức năng dù đã khóa tham số:* Ngay cả khi các kênh thuộc ticket cũ được khóa cứng hoàn toàn về mặt trọng số, việc cập nhật các kênh mới trong $\mathcal{S}_t^V \cup \mathcal{S}_t^L$ vẫn thay đổi tổng biểu diễn đi qua các tầng sau trên đầu vào của nhiệm vụ cũ. Các đại lượng $\mathrm{Cost}^L$ và $\mathrm{Cost}^V$ là ước lượng rủi ro phân bổ bậc hai cục bộ, không phải cận trên tuyệt đối cho mức giảm độ chính xác khi dịch chuyển tham số lớn.
-4. *Điểm dừng phẳng hoàn toàn:* Nếu trên một nhiệm vụ quá khó, mọi câu trả lời mẫu của chính sách khởi đầu đều nhận cùng mức thưởng $0$ (không có độ tương phản phần thưởng), nhánh Text ở Bước 1 không thể di chuyển để mở khóa bộ đọc ảnh; khi đó cần cơ chế lấy mẫu lại hoặc khởi động có hướng dẫn (Phụ lục D.1).
+**ScienceQA → TextVQA → VizWiz → GQA → Geometry3K → PathVQA → Super-CLEVR.**
 
----
+MATC có cơ hội tạo khác biệt khi ba điều cùng xảy ra. Mô hình cũ đã khai thác được thông tin ảnh cần giữ. Nhiệm vụ mới có chi tiết thị giác mà chỉ học Text chưa khai thác hết. Rollout gốc khó chỉ ra đúng vùng Vision hữu ích, trong khi vẫn còn một số quyết định nhạy ảnh để hiệu chuẩn. **Ảnh khó hoặc lời giải dài riêng lẻ chưa đủ.** Nếu ViT hoàn toàn không truyền thông tin liên quan và mọi bước gốc bằng 0, Vis cũng thất bại theo (9).
 
-## Tài liệu tham khảo chọn lọc (References)
+| Ưu tiên chốt trước | Dự đoán từ phương pháp | Quan sát có thể bác bỏ |
+|---|---|---|
+| **P1 · GQA → Geometry3K** (4 → 5) | Cùng ảnh GQA có thể phục vụ nhiều câu hỏi về vật thể và quan hệ. Sửa ViT để đọc ký hiệu nhỏ trên hình học có thể ảnh hưởng cả các câu hỏi cũ khác nội dung. Nếu lời giải dài nhưng chỉ vài token nhạy ảnh, Vis có cơ hội hơn Gain. | Đề bài chữ đã đủ hoặc chỉ học Text đã giải được. Lời giải dài nhưng trọng số tráo cũng tốt ngang Vis. |
+| **P2 · PathVQA → Super-CLEVR** (6 → 7) | Chuyển từ mô bệnh học sang tổ hợp thuộc tính và quan hệ trên ảnh tổng hợp. Kiểm tra chi phí đổi biểu diễn và chất lượng chọn nhóm khi không dựa vào đọc chữ. Đây cũng là cặp ở Bảng 12 của bài ICML. | PathVQA chủ yếu được giải bằng thiên lệch đáp án, hoặc Super-CLEVR chỉ cần đổi cách suy luận. Khi đó ít cơ sở để kỳ vọng mở ViT. |
+| **Đối chứng · TextVQA → VizWiz** (2 → 3) | Theo dõi mất khả năng đọc chữ cũ. Trên ảnh mờ hay câu không thể trả lời, dự đoán lợi ích mở ViT nhỏ hơn nếu chỉ cần học cách từ chối. | Mở ViT vẫn giúp đọc được chi tiết trên ảnh kém chất lượng. Kiểm tra riêng mẫu trả lời được và không trả lời được nếu có nhãn. |
+| **Đối chứng trong ScienceQA** | Theo [ví dụ chuẩn bị dữ liệu](https://github.com/zhhvvv/rft_vs_sft/blob/c97d5639a931324e9e4ff8ec1e1c4fb3a46c83d4/dataset_download_and_format_demo/dataproc.ipynb), dùng phần có ảnh. Nếu có bản không ảnh, chỉ dùng ở phân tích phụ về ngôn ngữ và định dạng. | Lợi ích tương tự trên mẫu không ảnh làm yếu cách giải thích dựa trên tín hiệu thị giác. |
 
-- **AIM (2026).** Asymmetric Importance Masking for Continual Multimodal Learning. *arXiv:2604.14779*.
-- **Hamed Damirchi et al. (2025).** The quest for winning tickets in low-rank adapters / Multiple Ticket Hypothesis in RLVR. *arXiv:2512.22495 / arXiv:2602.01599*.
-- **Shristi Das Biswas et al. (2026).** ELLA: Efficient lifelong learning for adapters in large language models. *EACL 2026*.
-- **Jonathan Frankle and Michael Carbin (2019).** The lottery ticket hypothesis: Finding sparse, trainable neural networks. *ICLR 2019*.
-- **Yu Huang et al. (2022).** Modality competition: What makes joint training of multi-modal network fail in deep learning? *ICML 2022*.
-- **Huang et al. (2025).** MG-CLIP: Modality gap preservation and compensation in continual CLIP. *arXiv:2507.09118*.
-- **Diederik P. Kingma and Jimmy Ba (2015).** Adam: A method for stochastic optimization. *ICLR 2015*.
-- **James Kirkpatrick et al. (2017).** Overcoming catastrophic forgetting in neural networks (EWC). *PNAS*, 114(13):3521–3526.
-- **Lirui Luo et al. (2026a).** Beyond forgetting: Diagnosing and harnessing shared reasoning in continual RLVR (CRG & CPR). *arXiv:2608.18574*.
-- **Mao-Lin Luo et al. (2026b).** RL Forgets! Towards continual policy optimization (CPO & MRCL). *arXiv:2607.04364*.
-- **Arun Mallya and Svetlana Lazebnik (2018).** PackNet: Adding multiple tasks to a single network by iterative pruning. *CVPR 2018*.
-- **James Martens and Roger Grosse (2015).** Optimizing neural networks with Kronecker-factored approximate curvature. *ICML 2015*.
-- **Ashwinee Panda et al. (2024).** Lottery ticket adaptation: Mitigating destructive interference in LLMs. *arXiv:2406.16797*.
-- **Peng et al. (2025).** FPCD: Feature projection and contrastive distillation for continual multimodal learning. *arXiv:2507.19839*.
-- **Simon Schrodi et al. (2024).** Two effects, one trigger: On the modality gap, object bias, and information imbalance in contrastive vision-language models. *ICLR / arXiv:2404.07983*.
-- **Zhihong Shao et al. (2024).** DeepSeekMath: Pushing the limits of mathematical reasoning in open language models (GRPO). *arXiv:2402.03300*.
-- **VDA / VEPO (2026).** Visual Dependency-Aware & Visual-Entropy Policy Optimization for Multimodal Reasoning. *arXiv:2608.26095 / arXiv:2606.03937*.
-- **Xiao Wang et al. (2023).** Orthogonal subspace learning for language model continual learning (O-LoRA). *Findings of EMNLP 2023*.
-- **Juzheng Zhang et al. (2025).** LoRI: Reducing cross-task interference in multi-task low-rank adaptation. *COLM 2025*.
-- **Zhang et al. (2024).** Gradient-based parameter selection for efficient fine-tuning. *CVPR 2024*.
+P1 là phép thử chính cho **sự giao nhau của hai gap**. P2 kiểm tra phạm vi khái quát. Chạy hai pilot độc lập từ cùng mô hình nền, mỗi pilot chỉ học cặp đã định. Khi xác nhận, lặp phép so chính từ checkpoint sau **đủ bốn** và **đủ sáu** nhiệm vụ trước, đo quên trên toàn bộ lịch sử và riêng nhiệm vụ ngay trước. Hai cặp rút gọn không thể thay cho kết quả chuỗi bảy nhiệm vụ. Không thay cặp nếu kết quả âm.
 
----
----
+**Huấn luyện và chấm điểm.** Dùng prompt CoT theo Hình 5, trả lời trong `\boxed{...}` sau khối `<think>...</think>`. Theo (7) của bài ICML, $r^{\rm train}=0{,}9r_{\rm acc}+0{,}1r_{\rm format}$. Verifier so đáp án sau chuẩn hóa theo giao thức đã khóa. $J$, (14) và E1–E3 chỉ dùng $r_{\rm acc}$ trên câu trả lời sinh mới. [Mã chấm của tác giả](https://github.com/zhhvvv/rft_vs_sft/blob/c97d5639a931324e9e4ff8ec1e1c4fb3a46c83d4/EasyR1/examples/reward_function/math.py) lấy đáp án từ khung nên lỗi định dạng vẫn có thể làm mất điểm. Báo tỷ lệ trích xuất được, điểm định dạng và phân tích phụ với bộ trích xuất đáp án cuối đã khóa, kể cả khi thiếu khung. Không dùng phân tích phụ để chọn ticket.
 
-# Chương Phụ lục (Appendix): Chi tiết Toán học, Bộ ước lượng và Mở rộng
-
-Chương phụ lục này cung cấp bảng ký hiệu chuẩn, biểu thức đầy đủ của hàm mục tiêu RLVR, chứng minh chặt chẽ cho các mệnh đề chẩn đoán ở Mục 3, công thức chi tiết của các bộ ước lượng thống kê và bộ giải chọn ticket ở Mục 4, cùng phương án mở rộng cho trường hợp hai nhánh khóa lẫn nhau.
-
-### Bảng 1: Tổng hợp các ký hiệu chính trong bài báo
-
-| Ký hiệu | Ý nghĩa |
+| Cấu hình pilot đề xuất | Quy tắc chung cho hai cặp |
 |---|---|
-| $t, s, T$ | Chỉ số nhiệm vụ hiện tại, nhiệm vụ đã học trong quá khứ ($s < t$) và tổng số nhiệm vụ |
-| $I_m, Q_m, y_{ms}, y_{msu}$ | Ảnh, câu hỏi của mẫu $m$; câu trả lời thứ $s \in \{1,\dots,G\}$; token thứ $u$ trong câu trả lời đó |
-| $\mathcal{P}_V, \mathcal{P}_L$; $i, j$; $c_i, c_j$ | Tập đơn vị ứng viên của Vision và Text; chỉ số đơn vị Vision $i$, Text $j$; số tham số của đơn vị |
-| $\mathcal{F}_t^V, \mathcal{F}_t^L$; $\mathcal{S}_t^V, \mathcal{S}_t^L$ | Tập đơn vị còn tự do đầu task $t$ và ticket được chọn cho Vision, Text tại task $t$ |
-| $Z_v(I), \bar{Z}_v(I), \widetilde{Z}_v(I)$ | Biểu diễn token ảnh gốc, biểu diễn ảnh đã làm phẳng không gian và biểu diễn ảnh đã chuẩn hóa đơn vị |
-| $D_i(I), \mathbf{e}_l(I, Q)$ | Jacobian biểu diễn $\partial \operatorname{vec}(Z_v(I))/\partial \mathbf{v}_i$ và vector độ nhạy đọc ảnh của chính sách ngôn ngữ |
-| $\Pi_\parallel, \Pi_\perp$ | Phép chiếu trực giao lên hướng đọc $\mathbf{e}_l(I, Q)$ và lên phần bù trực giao không được đọc |
-| $\delta_{msu}, w_{msu}^{\mathrm{vis}}$ | Độ nhạy thị giác của token $y_{msu}$ và trọng số tập trung thị giác đã chuẩn hóa |
-| $n_{\mathrm{cal}}, n_{\mathrm{batch}}, G$ | Số câu hỏi hiệu chuẩn, số câu hỏi trong một bước huấn luyện và số rollout sinh cho mỗi câu hỏi |
-| $\hat{\mu}_{gk}, \hat{\sigma}_{gk}^2, \hat{\mu}_{gk,+}^2$ | Trung bình gradient mẫu, phương sai gradient giữa các câu hỏi và bình phương kỳ vọng khử chệch |
-| $\hat{v}_{gk}, d_{gk}, \rho_k$ | Momen bậc hai dự kiến của minibatch, hệ số chia bước kiểu Adam và tỷ số tín hiệu trên nhiễu (SNR) |
-| $\eta, N_T, T_0, N_V$ | Tốc độ học, tổng số bước của task, số bước khởi động `Text-First` và số bước học chung còn lại ($N_T - T_0$) |
-| $\Omega_{t,\alpha}^\pi, \Omega_{t,i}^Z$ | Độ nhạy Fisher hành vi tích lũy (mọi tham số) và năng lượng Jacobian biểu diễn ảnh tích lũy (đơn vị Vision) |
-| $\mathrm{Gain}_g(N), \mathrm{Cost}_g(N)$ | Điểm lợi ích thích nghi dự kiến và chi phí rủi ro can nhiễu lịch sử trên chân trời $N$ bước |
-| $\lambda_L, \lambda_V, \gamma_Z, \tau_{\mathrm{gate}}$ | Hệ số phạt rủi ro của Text, của Vision, trọng số rủi ro biểu diễn ảnh và ngưỡng cổng chọn lọc an toàn |
+| Mô hình và lịch | Qwen2.5-VL-3B-Instruct, BF16, ba seed ghép cặp. Học task cũ 128 bước GRPO toàn mô hình, lưu thống kê (10)–(11) khi còn quyền dùng train, nhân bản cùng checkpoint cho mọi nhánh của seed. Task mới có $N_T=64$ bước giữ lại, $T_0=10$, $H=4$, còn 50 bước. |
+| Sinh và tối ưu | Mỗi bước có 16 prompt, $G=8$ rollout mỗi prompt, nhiệt độ 1, top-p 1, tối đa 1.024 token trả lời. GRPO (19), AdamW, learning rate $10^{-6}$ cố định, không warmup hay weight decay, $\beta_{\rm KL}=0{,}01$. Reset optimizer đồng bộ ở ranh giới chặng. |
+| Ticket | Cho phép tái sử dụng, $K=1\%$ tổng số trọng số MLP đủ điều kiện, $K_V=K_L=K/2$. Ghép số trọng số thực. Giới hạn mỗi tầng theo tỷ lệ dung lượng MLP của tầng trong nhánh, làm tròn đến bó gần nhất trong trần tổng. |
+| Hiệu chuẩn | $C_L,C_V$ mỗi phần 128 cụm, chia $A,B$ mỗi nửa 4 minibatch × 16 prompt. $\delta_{\max}=5$, $\varepsilon_w=0$, $\lambda_L=\lambda_V=1$, $\gamma_Z=1$, $\gamma_0=0{,}5$ với chuẩn hóa ở Phụ lục C. |
+| Cổng | $M\le2$, $\alpha=0{,}05$, $\delta_{\rm open}=0$, $\delta_{\rm obs}=0{,}005$. So từng ứng viên với đúng nhánh $L$ ở bước 14. Không xem lại cổng khi thay đề cử. |
 
----
+**Chia trước theo ảnh hoặc bài gốc.** Gộp các câu hỏi, bản sao và biến thể cùng nguồn trước khi chia. Kiểm tra trùng giữa các task, ưu tiên bảo toàn test và loại bản trùng khỏi train. Giữ một prompt cố định mỗi cụm khi đo, ngoại trừ phân tích nhiều câu hỏi E1. Dành các phần sau từ train của từng cặp. Bộ đánh giá chính vẫn được niêm phong.
 
-## Phụ lục A. Hàm Mục tiêu Huấn luyện và Không gian Tham số
+| Phần | Số cụm mục tiêu | Ai dùng và dùng khi nào |
+|---|---:|---|
+| $O_A,O_B$ | 128 mỗi phần, task cũ | Chỉ bộ đánh giá giữ trước khi học task cũ. Không tham gia lịch sử. |
+| $C_L,C_V$ | 128 mỗi phần, task mới | Thuật toán chọn $L$ và đề cử $V$. |
+| $D_{\rm train}$ | Phần train còn lại | Học thật và học thử. Lặp prompt theo lịch chốt trước nếu cần. |
+| $D_{\rm gate}$ | 512, task mới | Chỉ mở một lần sau khi khóa mọi ứng viên và đối chứng. |
+| $D_{\rm lib},D_{\rm diag}$ | 64 và 128, task mới | Bộ đánh giá lập thư viện và chấm độc lập ở hai mốc E2. |
+| $E_A,E_B$ | 128 mỗi phần, task mới | Bộ đánh giá đo Learn, tách hẳn khỏi cổng. |
 
-### A.1. Hàm Mục tiêu RLVR Cắt tỉa (GRPO / GSPO Surrogate)
+Mục tiêu là 1.216 cụm task mới ngoài phần học. Kiểm kê số cụm thật trước, đặc biệt với Geometry3K. Nếu thiếu, ưu tiên giữ tối thiểu 256 cụm học và các tập chẩn đoán độc lập, giảm số cụm cổng trước khi xem điểm. Dưới 128 cụm cổng chỉ chạy chẩn đoán trước cổng trong pilot. Nếu vẫn thiếu, báo không đủ dữ liệu cho phép so tương ứng. Không mượn test hoặc tái sử dụng cụm để tăng cỡ mẫu. Mỗi cụm đánh giá trong pilot và cổng được chấm bằng điểm trung bình của bốn câu trả lời sinh mới. Đơn vị độc lập là cụm ảnh.
 
-MATC không thay đổi công thức hàm mất mát huấn luyện mà chỉ quyết định tập tham số nào được cập nhật. Với câu hỏi $m$ có ngữ cảnh đầu vào $x_m = (I_m, Q_m)$, lấy mẫu $G$ chuỗi trả lời $\{y_{ms}\}_{s=1}^G$ từ chính sách sinh $\pi_{\mathrm{old}}$ ở nhiệt độ $\tau_{\mathrm{temp}}$. Bộ chấm tự động trả về phần thưởng $R_{ms} \in \{0, 1\}$ (hoặc thang $[0, 1]$ có kiểm chứng). Lợi thế chuẩn hóa trong nội bộ nhóm câu trả lời của cùng câu hỏi $m$ là:
+**Kiểm tra khả năng diễn giải.** Trước khi mở báo cáo E1–E3, khóa mask, seed, mọi mốc và quy tắc chạy dài. Bộ đánh giá đo điểm cũ trước và sau học cũ, so ảnh thật với ảnh tráo khớp kích thước, và so với đoán theo tần suất nhãn khi phù hợp. Ở task mới, báo tỷ lệ nhóm có cả đáp án đúng lẫn sai, khoảng còn có thể học và lợi ích thật của cập nhật chung so với chỉ Text. Khi điểm cũ sát sàn hoặc không thấy bằng chứng dùng ảnh, chưa đủ căn cứ kết luận về quên thị giác. **Không đòi hỏi mô hình đã dùng tốt ảnh mới từ đầu**, vì như vậy sẽ loại chính trường hợp có điểm mù. Báo cả các trường hợp thiếu tín hiệu.
+
+Trong lúc học task mới, thuật toán chỉ có $C_L,C_V,D_{\rm train},D_{\rm gate}$ của task này và thống kê tổng hợp. Không chuyển kết quả chẩn đoán, dữ liệu cũ hay điểm cũ cho bộ chọn. Mọi thông tin từ câu hỏi phụ, nhãn loại ảnh và độ dài lời giải chỉ phục vụ diễn giải.
+
+### 5.2. Đo học mới và quên trên cùng checkpoint
+
+Với $m$ là quy trình cập nhật từ đầu nhiệm vụ $t$, ký hiệu $\theta_h^m$ là checkpoint sau $h$ bước thực giữ lại. Đặt
 
 $$
-\bar{R}_m = \frac{1}{G} \sum_{s=1}^G R_{ms},
-\qquad
-\widehat{A}_{ms} = \frac{R_{ms} - \bar{R}_m}{\operatorname{std}_s(R_{ms}) + \epsilon_{\mathrm{adv}}},
+L_h(m)=J_t(\theta_h^m)-J_t(\theta_0),\qquad
+F_h(m)=\frac1{t-1}\sum_{s<t}
+\big[J_s(\theta_0)-J_s(\theta_h^m)\big],\quad t>1.
 \tag{15}
 $$
 
-với $\epsilon_{\mathrm{adv}} > 0$ giúp ổn định chia và $\widehat{A}_{ms}$ được giữ cố định khi lấy đạo hàm. Đặt tỷ số hợp lý $\tau_{msu}(\theta)$ (ở mức token cho GRPO hoặc trung bình hình học cấp chuỗi $\big(\prod_{u'=1}^{|y_{ms}|} \frac{\pi_\theta(y_{msu'} \mid x_m, y_{ms,<u'})}{\pi_{\mathrm{old}}(y_{msu'} \mid x_m, y_{ms,<u'})}\big)^{1/|y_{ms}|}$ cho GSPO như cấu hình chuẩn trên VLM) và lượng phạt phân kỳ KL mẫu thấp phương sai $k_{msu}(\theta) = \frac{\pi_{\mathrm{ref}}}{\pi_\theta} - \log\frac{\pi_{\mathrm{ref}}}{\pi_\theta} - 1$. Tổn thất tại vị trí token $u$ là:
+Ở pilot, $J_s$ là kỳ vọng điểm đáp án ở cùng chế độ sinh trên các cụm giữ riêng. Learn cao hơn và Forget thấp hơn là tốt hơn. Forget âm nghĩa là điểm cũ tăng. Khi phân tích một thay thế từ $\theta_*$, báo thêm thay đổi so với $\theta_*$ để cô lập lợi ích sau Text-First. Mọi so sánh triển khai vẫn tính cả chặng Text từ $\theta_0$. Không đồng nhất $H$ bước sau khởi động với $H$ bước từ đầu nhiệm vụ.
+
+So phương pháp $m$ với đối chứng $b$ bằng $\Delta L=L_h(m)-L_h(b)$ và $\Delta F=F_h(m)-F_h(b)$. Đề xuất $\tau_L=\tau_F=0{,}01$ cho cải thiện có ý nghĩa, $\delta_L=\delta_F=0{,}005$ cho mức suy giảm chấp nhận được. Đây là ngưỡng nghiên cứu, không phải kết quả.
+
+| Kết luận | Điều kiện trên Learn | Điều kiện trên Forget |
+|---|---|---|
+| Học thêm và không quên quá dung sai | $\Delta L\ge\tau_L$ | $\Delta F\le\delta_F$ |
+| Giảm quên và không mất quá nhiều khả năng học | $\Delta L\ge-\delta_L$ | $\Delta F\le-\tau_F$ |
+
+Kiểm tra cả hai điều kiện trên cùng dòng bằng cận bất lợi của các khoảng bất định. Để gọi hai mức Learn tương đương, khoảng của $\Delta L$ phải nằm trọn trong $[-\delta_L,\delta_L]$. Không tìm thấy khác biệt chưa đủ để kết luận tương đương.
+
+<a id="e1"></a>
+### 5.3. E1 — Vision có dễ gây quên hơn ở cùng khả năng học?
+
+**Gap 1.** Trên P1, học Geometry3K bằng ViT có làm GQA giảm nhiều hơn học bằng LLM ở cùng Learn dương? Đo $F_{\rm Vision\ only}-F_{\rm Text\ only}$ rồi lặp trên P2. Để ủng hộ Gap 1, cận dưới của chênh lệch Forget phải đạt 1 điểm phần trăm và hai mức Learn phải tương đương theo §5.2. Kiểm tra riêng việc thêm Vision vào một ticket Text có cải thiện cặp Learn–Forget hay không.
+
+| Nhánh từ cùng $\theta_0$ | Phân bổ | Mục đích |
+|---|---|---|
+| Chỉ Text, ViT cố định | $K$ cho LLM | Mốc đóng băng ViT với đầy đủ ngân sách |
+| Chỉ Vision | $K$ cho ViT khi đủ chỗ | So trực tiếp hậu quả sửa biểu diễn |
+| Vision + Text từ bước đầu | $K_V+K_L=K$ | Lợi ích phân bổ cho Vision ở cùng ngân sách |
+| Chỉ giao diện | Chỉ merger hoặc projector | Kiểm tra nút thắt trung gian. Báo số tham số thực |
+| Cùng ticket Text $L$, có hoặc không mở Vision sau $T_0$ | Giữ nguyên $L$ | Lợi ích biên khi mở ViT. Ghi riêng vì ngân sách thực khác nhau |
+
+Dùng cùng quy tắc xếp hạng theo Gain gốc, chưa phạt lịch sử, cho ba nhánh MLP đầu. Ghép số trọng số thực, số bước, learning rate, prompt, seed và lịch optimizer. Nếu không ghép được thì báo riêng. Đo thêm mask ngẫu nhiên khớp tầng và đối chiếu thư viện E3 để tránh kết luận ViT vô ích chỉ vì rollout chọn sai ViT. Đo riêng MATC đầy đủ khi đánh giá phương pháp.
+
+**Ghép mức học.** Lưu các mốc 4, 10, 16, 32, 48, 64. Đặt trước các đích Learn +1, +2 và +4 điểm phần trăm. Trên $E_A$, với mỗi đích lấy mốc gần nhất của từng nhánh trong $\delta_L$, giải hòa bằng mốc sớm hơn. Phép so chính dùng đích chung cao nhất tìm được trên $E_A$. Kiểm tra trên $E_B$ rằng cả hai có Learn dương, chênh lệch tương đương theo §5.2 rồi mới diễn giải hiệu Forget trên $O_B$. Đổi vai hai nửa để kiểm tra độ bền. Báo cả đường Learn–Forget, so cùng số bước, cùng GPU-giờ và tỷ lệ ghép thành công. Nếu Vision không học được hoặc hai miền không giao nhau, đánh dấu chưa phân định.
+
+**Kiểm tra cơ chế dùng chung ảnh.** Đo $d_Z=\mathbb E_I\|\widetilde Z_{v_h}(I)-\widetilde Z_{v_0}(I)\|^2$ trên ảnh cũ và mới. Khi có nhiều câu hỏi cùng ảnh, giữ câu hỏi phụ ngoài train. So mức giảm điểm trên câu phụ cần chi tiết khác với câu phụ dùng cùng chi tiết, rồi so chênh lệch đó giữa Vision và Text ở cùng Learn. Chỉ dùng phân nhóm có sẵn hoặc gán độc lập trước khi xem kết quả để đánh giá. Thiếu dữ liệu thì báo độ phủ, không sinh luật giám sát cho từng task.
+
+Với giao diện cố định, chấm thêm bốn trạng thái $(v_0,l_0),(v_h,l_0),(v_0,l_h),(v_h,l_h)$ trên cùng dữ liệu cũ. Thay lại ViT cũ giúp kiểm tra đóng góp của trạng thái Vision. Đổi chéo không tái tạo đường học. Báo thêm thay đổi của chênh lệch điểm giữa ảnh đúng và ảnh tráo trên GQA và PathVQA. Nếu chỉ thấy drift lớn mà không thấy giảm điểm, chưa xác nhận Gap 1. Nếu tác động nằm chủ yếu ở merger, thu hẹp phát biểu về ViT.
+
+<a id="e2"></a>
+### 5.4. E2 — Rollout có xếp sai Vision nhiều hơn Text?
+
+**Gap 2.** Với cùng quyền cập nhật, rollout có bỏ qua các bó Vision thật sự giúp trả lời tốt hơn khi học cùng Text? Trên P1, dự đoán mức bỏ sót tăng khi các quyết định cần ảnh tập trung trong ít token. P2 cho biết hiện tượng có còn khi bỏ yếu tố đọc ký hiệu.
+
+**Thư viện chung với E3.** Trên $D_{\rm lib}$ ở đầu task mới, dùng một lượt dựng thư viện riêng đã khóa để xếp theo chuẩn gradient gốc chia căn số trọng số. Trong mỗi nhánh, cố định lõi $7/8$ ngân sách nhánh. Giữ một bó biên trong mask và bốc bốn bó thay thế ngoài mask, trong đó ít nhất hai bó từ nửa dưới thứ hạng. Phân tầng theo độ sâu, ghép số trọng số và ghi sai lệch. Mỗi lựa chọn gồm lõi và một bó. Dùng **cùng chỉ số tham số** qua hai mốc và các seed. Không dựng lại thư viện theo kết quả học thử.
+
+Tại mỗi $\theta_a$, $a\in\{0,*\}$, chạy $H=4$ bước GRPO cho 25 tổ hợp $(V_i,L_j)$ với $i,j=1,\ldots,5$, thêm năm nhánh $(\varnothing,L_j)$ và năm nhánh $(V_i,\varnothing)$. **35 đường học** dùng cùng optimizer mới, lịch prompt và seed ghép cặp. Ký hiệu $\varnothing$ là khóa cả nhánh. Tại $\theta_*$ mọi ô thừa hưởng cùng trọng số Text sau khởi động. Đổi $j$ chỉ thay quyền cập nhật tiếp theo. Đây là phép đo chẩn đoán, còn MATC triển khai giữ nguyên $L$.
+
+**Đo đúng bước dùng để cập nhật.** Trên các bó đã bốc trước, so $\widehat d_{gk}^{\,2}$ với bình phương dịch chuyển thực sau một bước trên minibatch mới. So Gain với mức giảm loss gốc trên một batch độc lập giữ cố định rollout, policy sinh và advantage. Đánh giá riêng reward từ chuỗi sinh mới sau bước 1 và bước 4. Lặp với dự báo từ gradient có trọng số ở cả hai phía như bản cũ để đo tác hại của lệch mục tiêu hiệu chuẩn và huấn luyện.
+
+**Đích đánh giá độc lập.** Đặt $U^a_{ij}=J_t(\theta^a_{ij,H})-J_t(\theta_a)$. Đo lợi ích thêm Vision $B^a_{V,i\mid j}=U^a_{ij}-U^a_{\varnothing j}$ và thêm Text $B^a_{L,j\mid i}=U^a_{ij}-U^a_{i\varnothing}$. Với cùng đối tác, trừ đi mốc cố định giữ nguyên thứ hạng nhưng cho biết mở nhánh có lợi hay gây hại. Chấm bó biên bằng $D_{\rm diag}$, đánh giá lợi ích bằng $E_A,E_B$. Trước tiên dùng chuẩn gradient gốc trên mỗi căn tham số làm điểm $S$. Khi chuyển sang Gain hoặc Vis, lấy trung bình các nhóm theo số trọng số. Chưa trừ Cost khi chỉ xét Learn.
 
 $$
-\ell_{msu}(\theta)
-=
--\min\Big\{
-\tau_{msu}(\theta)\widehat{A}_{ms},\;
-\operatorname{clip}\!\big(\tau_{msu}(\theta),\, 1 - \epsilon_{\mathrm{low}},\, 1 + \epsilon_{\mathrm{high}}\big)\widehat{A}_{ms}
-\Big\}
-+ \beta_{\mathrm{KL}} k_{msu}(\theta).
+r_V^a=\tfrac15\sum_j\operatorname{Spearman}_i(S^V_i,B^a_{V,i\mid j}),
+\qquad
+r_L^a=\tfrac15\sum_i\operatorname{Spearman}_j(S^L_j,B^a_{L,j\mid i}).
 \tag{16}
 $$
 
-Gọi $Z_m = \sum_{s=1}^G |y_{ms}|$ là tổng số token trả lời hợp lệ của câu hỏi $m$ (bỏ qua token đệm và prompt). Tổn thất của câu hỏi $m$ và tổn thất trên một minibatch huấn luyện gồm $n_{\mathrm{batch}}$ câu hỏi lần lượt là:
+Phép so chính là $r_V^0-r_L^0$ với cách chấm gốc. Gap 2 được ủng hộ khi chênh lệch này âm ổn định, số lần bỏ sót hữu ích ở Vision cao hơn và kiểm soát thang đo, nhiễu chưa giải thích hết chênh lệch. Báo từng hàng, cột và độ lặp lại khi chia đôi đánh giá. Nếu thứ hạng thật phẳng hoặc đảo mạnh giữa hai nửa, ghi chưa phân định thay vì gán tương quan bằng 0. Năm lựa chọn chỉ phản ánh vùng thay thế đã lấy mẫu.
+
+**Bỏ sót có hậu quả** xảy ra khi một bó ngoài mask thuộc nửa dưới thứ hạng ban đầu, sau cùng chặng Text lại có $B^*_{V,i\mid j}>0$ và hơn lựa chọn đầu của rollout ít nhất $\tau_L$ với cùng $j$, được kiểm lại ở nửa dữ liệu độc lập. Báo tỷ lệ trên số đối tác đủ độ phân giải và làm phép đối xứng cho Text. E3 kiểm tra liệu lợi ích này có phải trả bằng quên hay không.
+
+| Nguồn sai số cần phân biệt | Can thiệp và dấu hiệu quyết định |
+|---|---|
+| Lệch thang giữa nhánh | Cùng rollout, so xếp chung, chia ngân sách và chuẩn hóa theo tầng. Đo tỷ trọng Vision được chọn lẫn thứ hạng nội bộ. Nhân toàn nhánh với một hằng số chỉ thay đổi cạnh tranh liên nhánh. |
+| Nhiễu ước lượng | Trên cùng prompt, dùng 4, 8, 16 rollout lồng nhau và hai lượt sinh độc lập. Báo chuẩn gradient tại đầu vào decoder, giao diện và ViT, cosine giữa hai lần ước lượng cùng nhóm, tỷ số tín hiệu trên nhiễu và độ lặp lại thứ hạng. Suy hao qua các tầng là chẩn đoán phụ. Nếu tăng mẫu khắc phục được, thu hẹp phát biểu về điểm mù. |
+| Pha loãng theo token | Chốt ngưỡng dài/ngắn theo trung vị độ dài trên $D_{\rm lib}$. Đo tỷ lệ tổng $\delta$ mà 10% token nhạy nhất chiếm, báo riêng chuỗi có tổng bằng 0. So Vis với Gain, trọng số tráo trong chuỗi và ảnh thay thế khớp số token. Đo thêm điểm trên từng nhóm độ dài đã ấn định từ rollout ban đầu của cùng prompt đánh giá, trước học thử. |
+| Text làm lộ tín hiệu | So điểm ở 0 với $U^0$, điểm ở $*$ với $U^*$. Sau đó **dùng cả điểm cũ và mới dự báo cùng $U^*$**. Theo dõi từng bó đổi hạng, thay đổi lợi ích thật và độ nhạy ảnh. So thêm khi loại phần thưởng định dạng khỏi cách chấm gradient trên cùng rollout. |
+| Hiệu chuẩn lại thông thường đã đủ? | Tại cùng $\theta_*$ so chuẩn gradient mới, Gain và Vis, cùng $L$, cùng lịch và chưa có Cost. Trong E3, cho đối chứng hai đề cử gốc độc lập và cùng cổng, hoặc dùng chi phí dư tăng số rollout. |
+
+**Tách thời điểm mở khỏi thời điểm đo.** Giữ cách chấm gốc và tổng số bước. So mở cả hai từ đầu, chấm Vision ở đầu nhưng mở sau $T_0$, rồi chấm lại và mở sau $T_0$. Hai nhánh trì hoãn có cùng $L$, checkpoint và số bước Vision. So hai nhánh này để đo riêng giá trị của chấm lại. Chỉ sau đó mới thêm Vis.
+
+**Đối chứng đúng ảnh.** Trên các bó bốc trước, lấy cùng một bước thử $v'-v_0$. Đo ảnh hưởng lên câu trả lời khi cộng vào $Z_{v_0}(I)$ phần thay đổi $Z_{v'}(I)-Z_{v_0}(I)$ của chính ảnh đó hoặc của ảnh khác khớp chuẩn và số token. Đối chiếu tại $l_0$ và $l_*$. Hiệu ứng đặc hiệu cho ảnh sau Text củng cố giả thuyết bộ đọc thay đổi. Can thiệp tráo có thể ra ngoài phân phối, nên kết luận chính dựa vào điểm trên ảnh thật.
+
+**Điều kiện thu hẹp Gap 2.** Gradient Vision nhỏ nhưng thứ hạng tốt ngang Text không xác nhận bất đối xứng hiệu chuẩn. Nếu tăng rollout hoặc hiệu chuẩn lại thông thường đã đủ, ưu tiên giải pháp đơn giản hơn. Nếu sau Text chỉ cải thiện định dạng mà không cải thiện xếp hạng hoặc lợi ích đúng ảnh, chưa có bằng chứng cho cơ chế đánh thức tín hiệu.
+
+<a id="e3"></a>
+### 5.5. E3 — Chọn sai gây thiệt hại bao nhiêu và có dự báo được không?
+
+**Nối hai gap.** Trên P1, có ticket đọc hình tốt hơn mà vẫn giữ GQA, hoặc giữ GQA tốt hơn ở cùng mức học hình học không? Lặp trên P2 với Super-CLEVR và PathVQA. Đo trên các ứng viên kể cả khi cổng đóng.
+
+**Đo trên cùng các ô.** Gắn $(L_{ij},F_{ij})$ theo (15) cho cả 25 ô tại mỗi mốc. Với mỗi Text $j$ cố định, gọi $b$ là ô có Vision được rollout xếp đầu. Trong tập $\mathcal M_j$ gồm năm lựa chọn Vision, đo hai cơ hội bị bỏ lỡ,
 
 $$
-\mathcal{L}_m(\theta)
-=
-\frac{1}{Z_m} \sum_{s=1}^G \sum_{u=1}^{|y_{ms}|} \ell_{msu}(\theta),
-\qquad
-\mathcal{L}_{\mathrm{batch}}(\theta)
-=
-\frac{\sum_{m=1}^{n_{\mathrm{batch}}} Z_m \mathcal{L}_m(\theta)}{\sum_{m=1}^{n_{\mathrm{batch}}} Z_m}.
+\begin{aligned}
+R_L(b)&=\max_{m\in\mathcal M_j:\,F_m\le F_b+\delta_F}(L_m-L_b),\\
+R_F(b)&=\max_{m\in\mathcal M_j:\,L_m\ge L_b-\delta_L}(F_b-F_m).
+\end{aligned}
 \tag{17}
 $$
 
-Trong pha hiệu chuẩn của nhánh Text, gradient câu hỏi của đơn vị $j$ là $\mathbf{g}_{mj}^{\mathrm{txt}} = \nabla_{\mathbf{l}_j} \mathcal{L}_m(\theta)$. Với nhánh Vision, $\ell_{msu}(\theta)$ được nhân với trọng số độ nhạy thị giác $w_{msu}^{\mathrm{vis}}$ như phương trình (6) trước khi lấy đạo hàm theo $\mathbf{v}_i$.
+Làm ngược lại khi giữ Vision cố định. $R_L$ đo mức có thể học thêm khi hạn chế tăng quên. $R_F$ đo mức có thể giảm quên trong khi vẫn học đủ. So hai nhánh ở cùng chi phí và báo cả độ phân tán, độ lặp lại của từng hiệu số qua seed. Với mức quên, so thêm độ phân tán giữa các thay thế Vision và giữa các thay thế Text trong tập có Learn tương đương. Nếu các ticket Vision khác nhau rất ít thì xếp sai thường xuyên vẫn có thể gây hậu quả nhỏ.
 
-### A.2. Cấu trúc Đơn vị Kênh MLP và Bảo đảm Đóng băng Tuyệt đối (Bitwise Freeze)
+**Giảm thiên lệch do chọn cực đại.** Dùng hai seed và $E_A,O_A$ để chọn ô tham chiếu cho từng mốc đã định, rồi kiểm lại cả ràng buộc và hiệu số trên seed còn lại với $E_B,O_B$. Luân phiên seed và đổi vai hai nửa. Báo ước lượng âm, ràng buộc không xác nhận được và tỷ lệ cặp đủ độ phân giải. Nếu bộ chọn thay đổi theo seed, cố định chỉ số mốc của seed được giữ lại khi chọn đối thủ tham chiếu. Không áp dụng cách ghép chỉ số qua seed cho các ticket ngoài thư viện không có cùng danh tính.
 
-**Đơn vị kênh trong ViT và LLM.** Trong một khối MLP chuẩn của ViT có dạng $\mathrm{MLP}(\mathbf{h}) = W_{\mathrm{out}} \phi(W_{\mathrm{in}} \mathbf{h} + \mathbf{b}_{\mathrm{in}}) + \mathbf{b}_{\mathrm{out}}$ với chiều ẩn trung gian $d_{\mathrm{ff}}$, kênh thứ $q \in \{1, \dots, d_{\mathrm{ff}}\}$ đóng góp số hạng $\mathbf{w}_{\mathrm{out}, :, q} \, \phi(\mathbf{w}_{\mathrm{in}, q, :}^\top \mathbf{h} + b_{\mathrm{in}, q})$. Ta định nghĩa một đơn vị kênh $\mathbf{v}_i$ gồm bộ ba $(\mathbf{w}_{\mathrm{in}, q, :},\, b_{\mathrm{in}, q},\, \mathbf{w}_{\mathrm{out}, :, q})$ (hoặc một bó gồm $B_{\mathrm{ch}}$ kênh liên tiếp để giảm chi phí quản lý chỉ số), có kích thước $c_i = B_{\mathrm{ch}}(2 d_{\mathrm{vis}} + 1)$. Tương tự, với MLP có cổng (SwiGLU) trong LLM $\mathrm{MLP}(\mathbf{h}) = W_{\mathrm{down}} \big(\operatorname{SiLU}(W_{\mathrm{gate}}\mathbf{h}) \odot (W_{\mathrm{up}}\mathbf{h})\big)$, một kênh tương ứng gom hàng thứ $q$ của $W_{\mathrm{gate}}$, hàng thứ $q$ của $W_{\mathrm{up}}$ và cột thứ $q$ của $W_{\mathrm{down}}$; các ma trận chiếu attention ($W_Q, W_K, W_V, W_O$) được chia theo hàng đầu ra.
+**E3 nối trực tiếp với E2.** Với mỗi bó Vision mà E2 đánh dấu bị bỏ sót trên $E_A$, theo dõi cùng bó qua bốn cột gồm thứ hạng sau Text, có lọt danh sách Gain hoặc Vis, có qua cổng, và hiệu số Learn–Forget trên $E_B,O_B$. Đếm cả trường hợp Vis đề cử được bó hữu ích nhưng Cost loại đúng vì gây quên, lẫn trường hợp Cost loại nhầm. Đổi vai hai nửa để kiểm tra độ bền. Qua đó có thể xác định MATC sửa đúng lỗi của rollout hay chỉ tình cờ tìm được một mask khác tốt hơn.
 
-**Chế độ cô lập tham số và bảo đảm không trôi ngoài Ticket.** Trước nhiệm vụ $t$, tùy theo ngân sách dung lượng chuỗi nhiệm vụ, tập đơn vị tự do $\mathcal{F}_t^M$ ($M \in \{V, L\}$) có thể được đặt ở chế độ *tách rời cứng* ($\mathcal{F}_t^M = \mathcal{P}_M \setminus \bigcup_{s < t} \mathcal{S}_s^M$, khóa vĩnh viễn các ticket đã học như PackNet/LoRI) hoặc *tái phân bổ có phạt chi phí* ($\mathcal{F}_t^M = \mathcal{P}_M$, cho phép mở lại đơn vị cũ nếu lợi ích vượt xa chi phí $\Omega_t$). Trong cả hai chế độ, tại nhiệm vụ $t$ hiện hành, gọi $M_t \in \{0, 1\}^{|\theta|}$ là mặt nạ nhị phân của ticket đang hoạt động ($\mathcal{S}_t^L$ trong $T_0$ bước đầu, và $\mathcal{S}_t^V \cup \mathcal{S}_t^L$ trong $N_V$ bước sau). Khi chạy AdamW:
+**Ba phép kiểm tra quyết định.** Giữ nguyên bộ chấm nhiệm vụ. So cặp có cùng ngân sách khi đo giá trị xếp hạng. Chỉ đưa mốc khóa cả nhánh vào phép đo lợi ích mở nhánh.
 
-1. Mọi tensor không chứa bất kỳ tọa độ nào của $M_t$ được đặt `requires_grad = False`.
-2. Trên các tensor có một phần tọa độ thuộc $M_t$, một gradient hook nhân trực tiếp $\mathbf{g} \leftarrow \mathbf{g} \odot M_t$ *trước* bước gom gradient phân tán (all-reduce / reduce-scatter), đồng thời buộc `weight_decay = 0` trên toàn bộ tọa độ ngoài $M_t$ (hoặc dùng decoupled weight decay đã nhân mặt nạ $M_t$).
+1. **Stability.** Với các cặp có Learn tương đương, so khả năng dự báo thứ tự Forget bằng độ dài bước, chỉ $\Omega^\pi$, chỉ $\Omega^Z$, và cả hai. So phương án thật khi bật hoặc tắt $\gamma_Z$, giữ cùng lịch Text, số ứng viên và cổng. Chỉ giữ thành phần thị giác nếu bổ sung thông tin ngoài hai mốc độ dài bước và hành vi, hoặc cải thiện kết quả triển khai được xác nhận độc lập.
+2. **Sàng lọc và cổng.** Trên thư viện chẩn đoán, giữ $L_j$ cố định và áp dụng cùng quy tắc đề cử cho các bó Vision thay thế. Tính riêng từng $j$, dùng $(\varnothing,L_j)$ làm mốc. Các cổng mô phỏng này chỉ phục vụ phân tích, không được dùng để chọn $j$ hay mở lại cổng thật. Đối chiếu cơ hội theo (17) ở toàn bộ lựa chọn, ở tập đề cử và sau quyết định cuối, với cùng mốc chỉ Text được bổ sung vào từng tập. Giữ tách biệt kết quả của MATC chạy trên toàn mô hình. Báo số lần đề cử bỏ sót, cổng từ chối ứng viên thực sự hữu ích, mở khi không có lợi ích và từ chối vì thiếu độ chính xác. Điểm cũ chỉ phục vụ phân tích hồi cứu.
+3. **Giá trị triển khai.** So checkpoint mà MATC thực sự giữ với chỉ Text, hiệu chuẩn lại sau cùng chặng Text, ticket ngẫu nhiên và cùng phương pháp bỏ từng thành phần. Đặc biệt, so với hai đề cử từ rollout gốc có cùng số lượt học thử để tách lợi ích của Vis khỏi lợi ích được thử thêm một lần. Báo cả số tham số mở thực, không chỉ trần ngân sách.
 
-Với khởi tạo trạng thái momen Adam bằng $0$ ở đầu chặng, tọa độ có $M_{t,\alpha} = 0$ nhận gradient đúng bằng $0$ ở mọi bước, kéo theo $m_\alpha = 0$, $v_\alpha = 0$ và bước cập nhật bằng $0$ chính xác trên bản sao trọng số thực `fp32`, bảo đảm trọng số lưu ra trùng khớp từng bit so với $\theta_{t-1}$ trên toàn miền bù $\overline{M}_t$.
+**Theo dõi đến cuối nhiệm vụ.** Chốt trước một bảng con $2\times2$ từ mỗi thư viện gồm một lựa chọn gốc và một bó ngoài mask bốc trước cho mỗi nhánh. Từ cùng mốc sau Text, học dài cho bốn ô này, hai ứng viên MATC nếu có, chỉ Text và đối chứng hiệu chuẩn lại. Giữ các đường E1 từ đầu nhiệm vụ để đối chiếu. Gộp đường học trùng hệt. Báo bao nhiêu ứng viên có lợi ở bước 14 còn giữ được lợi ích ở bước 64 và ngược lại. Học tiếp cả phương án bị cổng từ chối chỉ trong luồng đánh giá để phát hiện lợi ích muộn. Không suy kết quả dài hạn cho toàn bộ 25 ô.
 
----
+<a id="decision"></a>
+### 5.6. Chi phí, độ bất định và tiêu chí quyết định
 
-## Phụ lục B. Chứng minh các Mệnh đề Cơ chế ở Mục 3
+**Chi phí.** Với $M$ ứng viên, các đường từ $\theta_*$ cần $(M+1)H$ bước. Giữ lại $H$ bước của nhánh thắng, nên phần huấn luyện phát sinh là $MH\le8$ bước khi $H=4$. Chi phí này chưa gồm sinh rollout, hai lần hiệu chuẩn, đo trọng số ảnh, tính lịch sử và chấm cổng. Hai bảng chẩn đoán trên hai chuyển tiếp và ba seed cần $2\times35\times4\times2\times3=1.680$ bước ngắn trước khi gộp các đường trùng, chưa tính khởi động, E1 hay học dài. Không chạy bảng khi triển khai. Báo GPU-giờ, token sinh và bộ nhớ đỉnh. So ở cùng số bước giữ lại và ở cùng tổng GPU-giờ.
 
-### B.1. Chứng minh Động lực Dịch chuyển Chuẩn hóa Phương sai và Pha loãng Token (Phương trình (3)–(4))
+**Độ phân giải.** Báo riêng từng task và seed. Lấy mẫu lại theo cụm ảnh, giữ ghép cặp qua các phương pháp, mốc và mask. Giữ các câu hỏi cùng ảnh GQA hoặc PathVQA trong cùng cụm, phân tích hai chuyển tiếp riêng. Lặp khâu chọn tham chiếu trong mỗi lần lấy mẫu lại. Khi xác nhận một so sánh chính, dùng khoảng hai phía 97,5% trên mỗi trục để kiểm soát đồng thời hai tiêu chí ở mức 95% nếu từng khoảng đạt độ phủ danh định. Với ba seed, các khoảng theo ảnh chỉ mô tả bất định có điều kiện trên các lần huấn luyện này. Báo riêng biến thiên qua seed. Lặp với thư viện mới khi xác nhận để đo độ nhạy với cách lấy bó. Dùng dữ liệu xác nhận mới khi chọn hướng sau pilot.
 
-**Mô hình thống kê bước.** Xét một tọa độ tham số Vision $k$ trong $N$ bước cập nhật liên tiếp với tốc độ học hằng số $\eta > 0$. Giả sử tại mỗi bước $n \in \{1, \dots, N\}$, gradient minibatch quan sát được có phân rã:
+**Giới hạn của pilot.** Với độ lệch chuẩn ghép cặp theo cụm là $0{,}1$, khoảng 95% có nửa độ rộng $0{,}005$ cần xấp xỉ 1.537 cụm. Với 128 cụm, nửa độ rộng khi ấy vào khoảng 1,73 điểm phần trăm. Vì vậy E1–E3 chủ yếu giúp phát hiện hiệu ứng lớn. Dùng phương sai từ pilot để chốt số cụm đánh giá độc lập cho lần xác nhận ở §6. Nếu thiếu, báo chưa phân định và không nới dung sai sau khi xem điểm.
+
+**Giới hạn của cổng.** Khi $M=2$ và $\delta_{\rm open}=0$, AM–GM cho $E_m\le\tfrac14\sum_{\beta\in\mathcal B}(1+\beta\bar d_m)^n$. Để vế phải đạt 40, mức tăng quan sát cần ít nhất khoảng **0,93 điểm phần trăm ở 512 cụm** và **3,75 điểm ở 128 cụm**. Đây là cận cần, độ phân tán của hiệu số có thể khiến yêu cầu thực tế cao hơn. Trong mô phỏng B.4, với lợi ích thật 1 điểm và 512 cụm, một ứng viên chỉ qua cổng khoảng 20% số lần. Trước khi khóa $n$, mô phỏng lại với phân phối sai khác từ lượt kỹ thuật độc lập. Luôn báo điểm trước cổng và kết quả khi học tiếp. Cổng đóng thường xuyên chưa đủ để suy ra ViT vô ích.
+
+**Nếu cần kiểm tra nhanh**, chạy P1 trước. Sau khi kiểm tra điểm cũ và ảnh tráo, chạy E1 cùng hai bảng E2 trên một seed, tổng cộng 280 bước ngắn cho phần bảng. Tái sử dụng chính các ô đó để đo E3 trước cổng. Chỉ dùng lượt này để kiểm tra tín hiệu và chi phí. Hoàn tất ba seed, P2 và các đường học dài trước khi quyết định về hai gap.
+
+| Quan sát lặp lại trên dữ liệu độc lập | Quyết định tiếp theo |
+|---|---|
+| E1 thấy rủi ro lớn hơn, E2 thấy xếp sai nhiều hơn và E3 thấy tổn thất thực ở Vision | Hai gap gặp nhau. Chỉ tiến tới tuyên bố cải thiện continual learning nếu phương án giữ lại đạt §5.2 ở cuối nhiệm vụ. |
+| Vision hữu ích nhưng không gây quên nhiều hơn | Giữ câu hỏi hiệu chuẩn. Thu hẹp phát biểu về bất đối xứng quên. |
+| Chỉ Text đủ tốt ngay cả khi đối chiếu với thư viện hỗn hợp có độ phủ thích hợp | Hạ ưu tiên mở Vision trong miền đó. |
+| Hiệu chuẩn lại sau Text ngang MATC ở cùng chi phí | Chưa thấy giá trị riêng của cách chấm Vision mới. Ưu tiên biến thể đơn giản. |
+| Các ticket học gần ngang nhau nhưng quên khác nhau | Ưu tiên dự báo rủi ro. Nếu cổng thường loại phương án giảm quên, đánh giá một biến thể cho phép không kém về Learn trong nghiên cứu tiếp theo. |
+| Gain hoặc Cost không dự báo được nhưng thư viện có cơ hội | Sửa đại lượng dự báo tương ứng. Nếu tín hiệu chỉ xuất hiện với đối tác khác, kiểm tra Phụ lục E. |
+| Khoảng bất định quá rộng, thứ hạng không lặp lại hoặc kết quả đảo chiều cuối task | Chưa kết luận. Tăng độ phân giải đúng chỗ hoặc điều chỉnh chân trời đo trên lượt phát triển khác. |
+
+## 6. Xác nhận trên chuỗi đầy đủ
+
+### 6.1. Bảy nhiệm vụ ICML 2026 là kết quả chính
+
+[Bảng 9 của Lai và cộng sự](https://raw.githubusercontent.com/mlresearch/v306/main/assets/lai26h/lai26h.pdf) báo cáo **AvgAcc / FM** lần lượt là **60,0 / −2,3** cho GRPO, **57,5 / −4,5** cho RIF-RFT và **54,0 / −10,4** cho SFT, đơn vị %. GRPO đã quên ít theo trung bình này. Vì thế cần chứng minh MATC giữ được điểm cũ khi **vẫn học được task mới** và báo nhiệm vụ nào chịu thiệt. Ba cặp số trên chỉ mô tả công bố gốc.
+
+| Thành phần | Giao thức xác nhận |
+|---|---|
+| Dữ liệu | Giữ đúng bảy task và thứ tự §5.1. Lưu phiên bản, ID train/test, số cụm, nhãn, prompt, độ phân giải và bộ chấm từng task. [Script công bố](https://github.com/zhhvvv/rft_vs_sft/blob/c97d5639a931324e9e4ff8ec1e1c4fb3a46c83d4/EasyR1/examples/2_textvqa.sh) dẫn tới các tệp cục bộ của tác giả. Nếu phải dựng lại split hoặc dùng validation có nhãn làm test, ghi rõ sai khác và chạy lại toàn bộ đối chứng trên cùng split. |
+| Mốc gốc ICML | Qwen2.5-VL-7B-Instruct, cập nhật toàn mô hình, EasyR1, rollout batch 512, $G=8$, nhiệt độ 1, learning rate $10^{-6}$, $\beta_{\rm KL}=0{,}01$. Đối chiếu dữ liệu, số epoch từng task, policy tham chiếu và decoding với [mã gốc](https://github.com/zhhvvv/rft_vs_sft/tree/c97d5639a931324e9e4ff8ec1e1c4fb3a46c83d4/EasyR1) trước khi gọi kết quả là tái lập. |
+| Bảng so sánh V7 | Cùng 7B, cùng checkpoint ban đầu, cùng task và verifier. Áp dụng MATC từ task đầu, với lịch sử hành vi ban đầu bằng 0 và neo ảnh (11). Dùng GRPO (19), batch 16 prompt mỗi bước như pilot để tách rõ hiệu chuẩn và $H$ bước thử. Đánh giá mỗi prompt bằng một lần sinh, nhiệt độ 0,5, seed ghép cặp. Báo đúng đây là **giao thức kiểm soát của V7**. Chỉ so định lượng các dòng chạy lại trong cùng bảng. |
+| Dữ liệu sử dụng | Trên mỗi task, giữ riêng 128 cụm cho mỗi pha hiệu chuẩn và tối đa 512 cụm cổng, bảo toàn tối thiểu 256 cụm học. Không cần thư viện E2 trong lượt chính. Nếu còn dưới 128 cụm cổng, giữ nhánh chỉ Text và ghi rõ lý do. Khi thiếu cả dữ liệu chọn Text, giữ checkpoint và báo thiếu tín hiệu theo Phụ lục D. |
+| Lịch | Với $n_t$ prompt học còn lại sau khi dành riêng các cụm trên, chốt $N_t=\max(64,\lceil n_t/16\rceil)$, $T_0=\lceil0{,}15N_t\rceil$, $H=4$. Tính bước theo đường giữ lại. Ghi số lượt lặp nếu task nhỏ. Khởi tạo lại optimizer ở đầu mỗi task và sau $T_0$ cho các nhánh so lịch, giữ policy tham chiếu đầu task. |
+| Công bằng | Cùng tập học và lịch cho đối chứng cơ chế. Cho baseline không cần cổng thêm một lượt được dùng cả phần dữ liệu dự trữ, ở cùng tổng ngân sách sinh và học. Báo riêng lượt gốc có lọc mẫu. Ghi số prompt, token sinh, tham số mở thực, chi phí lưu thống kê, bộ nhớ đỉnh và GPU-giờ kể cả nhánh bị loại. |
+| Xác nhận | Tối thiểu năm seed ghép cặp sau pilot. Khóa lịch và trọng số chung trước khi xem test. Đánh giá checkpoint gốc và sau mỗi task trên cả bảy bộ test bằng quy trình tách khỏi trainer. Bộ chọn không đọc điểm test. Chạy lại P1 và P2 từ các tiền tố thật trên bản sao dành cho phân tích. |
+
+<a id="baseline"></a>
+### 6.2. Chọn baseline theo câu hỏi cần loại trừ
+
+Chỉ tính phương pháp bên ngoài có bằng chứng được nhận tại hội nghị. Hai mức so sánh cần tách riêng là hiệu quả của **toàn hệ thống** và hiệu quả của **quyết định chọn ticket**. Không yêu cầu phương pháp cập nhật toàn mô hình phải có cùng số tham số mở với MATC.
+
+| Vai trò trong bảng | Nguồn đã nhận | Cách chạy và câu hỏi |
+|---|---|---|
+| Mốc huấn luyện | [SFT và GRPO tuần tự trong ICML 2026](https://proceedings.mlr.press/v306/lai26h.html) | Chạy toàn mô hình như hai mốc. SFT có giám sát đáp án, báo riêng. GRPO là đối chứng RLVR chính cho câu hỏi liệu học on-policy đã đủ giữ kiến thức. |
+| Lọc mẫu bằng rollout | [RIF-RFT, ICML 2026](https://proceedings.mlr.press/v306/lai26h.html) | Lọc trước khi học theo Algorithm 1, giữ prompt nếu reward trung bình trên các rollout lớn hơn 0. Ghi tỷ lệ giữ chỉ nhờ định dạng và chạy thêm biến thể lọc bằng $r_{\rm acc}$ để kiểm tra. Báo phí lọc, số bước thật và đối chứng lấy ngẫu nhiên cùng số mẫu. So chọn mẫu với chọn tham số. |
+| Chống quên trong RLVR | [RaPO, NeurIPS 2026](https://neurips.cc/virtual/2026/poster/151854) | Chuyển từ học tăng dần theo lớp/miền sang bảy task. Giữ retention reward theo độ trôi so với policy trước và CTAN tích lũy thống kê qua task. Ghi rõ cách xử lý KL theo cấu hình RaPO, tránh phạt lặp. Chấm bằng verifier chung. |
+| Bảo vệ tham số | [Model-Dowser, ICML 2026](https://proceedings.mlr.press/v306/hwang26g.html) | Bản chuyển sang GRPO. Đo importance trước khi thích nghi, gộp theo trung bình trong bó MLP, ưu tiên giữ cố định nhóm quan trọng. Ghép $K_V,K_L$ và tầng. Kiểm tra liệu bảo vệ theo importance đã đủ so với kết hợp lợi ích mới và lịch sử ảnh. |
+| Chọn nhánh theo nhu cầu ảnh | [VNG-CT, NeurIPS 2026](https://neurips.cc/virtual/2026/poster/149631) | Đối chứng **phỏng theo VNG-CT**. Bản gốc dùng likelihood đáp án đích với ảnh thật/rỗng và có đường hiệu chuẩn riêng. Trong RLVR, đo chênh lệch log-likelihood trung bình mỗi token của cùng rollout trên hai đầu vào, lấy trung bình chênh lệch theo prompt rồi chặn trong $[0,1]$ để nhân vào gradient Vision. Text học mọi mẫu. Bỏ đường phụ, giữ cùng mask nền và ngân sách. Chỉ quy kết cho phép định tuyến này. |
+
+Khi thực hiện RIF-RFT, dùng prompt không chứa đáp án, chỉ đưa nhãn vào verifier. [Script tạo lời giải có gợi ý đáp án trong kho tác giả](https://github.com/zhhvvv/rft_vs_sft/blob/c97d5639a931324e9e4ff8ec1e1c4fb3a46c83d4/rollout_filter.py#L71-L75) có mục đích khác với phép lọc rollout không gợi ý ở đây. Khóa cách diễn giải reward trước khi chạy.
+
+Với ngân sách hạn chế, chạy GRPO, RIF-RFT và RaPO trước trên đủ chuỗi. Ưu tiên Model-Dowser ở E3 và VNG-CT ở E2, sau đó chạy đủ chuỗi cho cả hai bản chuyển. [VPPO, ICLR 2026](https://iclr.cc/virtual/2026/poster/10008609) là phép so phụ ở P1 nếu cần phân biệt đổi tín hiệu cập nhật token với đổi mask. Không gắn kết quả của một bản chuyển cho thuật toán gốc. Không đưa phương pháp chỉ có bản thảo vào bảng.
+
+**Các đối chứng nội bộ bắt buộc** dùng cùng GRPO, thư viện tham số và quy tắc đánh giá. Với so sánh sau Text, giữ đúng $L$ và checkpoint $\theta_*$ trong từng lần rẽ nhánh.
+
+| Đối chứng | Thành phần được cô lập |
+|---|---|
+| Khóa ViT, học Text với $K$ và với đúng $L$ | Phân bổ cùng tổng ngân sách và giá trị tăng thêm so với không mở ViT. |
+| Mask ngẫu nhiên khớp tầng, chi phí và số lượt thử | Giá trị của chọn vùng thay vì chỉ cập nhật thưa. |
+| Chấm ở đầu rồi mở trễ, chấm lại sau Text, chấm lại hai lần độc lập | Lịch mở, thay đổi bộ đọc, lợi ích của thêm một lần thử. Cả hai đề cử gốc dùng cùng cổng như MATC. |
+| Gain + Cost, hai Gain độc lập + Cost, Gain + Vis không Cost, bỏ riêng $\Omega^Z$ hoặc $\Omega^\pi$ | Giá trị của token nhạy ảnh và thông tin lịch sử ở cùng số cơ hội. Khi đo riêng Cost của Vision thì giữ $L$ cố định. |
+| MATC trước cổng và sau cổng | Phân biệt lỗi đề cử, lỗi quyết định mở và lợi ích xuất hiện muộn. Chỉ đường học được giữ mới tính vào bảng chính. |
+
+**Phép so quyết định cho đóng góp của Vis** là MATC với hai đề cử Gain gốc độc lập sau Text, cùng Cost, cùng $H$, cùng cổng và ngân sách tính toán. Chia đều ngân sách hiệu chuẩn giữa các đề cử hoặc báo lượt khớp GPU-giờ. Gộp mask trùng và báo số ứng viên thực. Nếu đối chứng này ngang MATC, chưa thể quy lợi ích cho Vis.
+
+<a id="metrics"></a>
+### 6.3. Điểm số và quy tắc kết luận
+
+Gọi $a_{ij}$ là điểm test trên task $j$ sau khi hoàn tất task $i$, $a_{0j}$ là điểm ban đầu, thang $[0,1]$. Báo cả ma trận và bốn số sau, nhân 100 khi trình bày.
 
 $$
-g_{k, n} = \mu_k + \xi_{k, n}^{\mathrm{vis}} + \xi_{k, n}^{\mathrm{txt}},
+\begin{aligned}
+\mathrm{AvgAcc}&=\tfrac1T\sum_{j=1}^T a_{Tj},&
+\mathrm{FM}&=\tfrac1T\sum_{j=1}^T\left(a_{Tj}-\max_{j\le k\le T}a_{kj}\right),\\
+\mathrm{Learn}&=\tfrac1T\sum_{j=1}^T(a_{jj}-a_{j-1,j}),&
+\mathrm{Forget}&=\tfrac1{T-1}\sum_{j<T}(a_{jj}-a_{Tj}).
+\end{aligned}
 \tag{18}
 $$
 
-trong đó $\mu_k \in \mathbb{R}$ là thành phần tín hiệu kỳ vọng thật từ các quyết định phụ thuộc ảnh; $\xi_{k, n}^{\mathrm{vis}}$ là nhiễu lấy mẫu từ các token phụ thuộc ảnh có kỳ vọng $0$, phương sai $\sigma_{k, \mathrm{vis}}^2$; và $\xi_{k, n}^{\mathrm{txt}}$ là nhiễu từ các token văn bản không phụ thuộc ảnh có kỳ vọng $0$, phương sai $\sigma_{k, \mathrm{txt}}^2$, độc lập với $\xi_{k, n}^{\mathrm{vis}}$ và độc lập qua các bước $n$. Khi đó phương sai tổng trên mỗi bước là $\sigma_k^2 = \sigma_{k, \mathrm{vis}}^2 + \sigma_{k, \mathrm{txt}}^2 > 0$, momen bậc hai dừng là $s_k^2 = \mathbb{E}[g_{k,n}^2] = \mu_k^2 + \sigma_k^2$, và SNR cấp bước ở (3) là:
+**Bảng chính theo ICML** dùng $T=7$. AvgAcc càng cao càng tốt. FM luôn không dương, gần 0 hơn là tốt hơn, chia cho 7 kể cả task cuối. Forget của V7 tính từ điểm ngay sau khi học, dương khi quên, chia cho 6. Hai đại lượng có thể khác nhau cả về mốc lẫn dấu.
+
+| Dòng cần báo | Điểm cuối từng task | AvgAcc ↑ | FM ↑ | Learn ↑ | Forget ↓ | Lần mở ViT | GPU-giờ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Mỗi baseline và đối chứng, một dòng riêng | 7 cột theo §5.1 | — | — | — | — | — | — |
+| MATC | 7 cột theo §5.1 | — | — | — | — | — | — |
+
+Áp dụng §5.2 cho Learn và Forget toàn chuỗi. Kiểm tra thêm AvgAcc và FM so với cùng đối chứng, nêu rõ đánh đổi nếu một trong hai giảm quá 0,5 điểm phần trăm. Báo riêng so sánh với GRPO, chỉ Text, hiệu chuẩn lại và RaPO. Kết quả P1 tốt nhưng cả chuỗi không cải thiện chỉ hỗ trợ kết luận theo điều kiện của P1. Nếu cổng luôn đóng, kết quả bảng chính phản ánh nhánh Text. Không quy cho việc chọn được vùng Vision.
+
+<a id="mrcl"></a>
+### 6.4. MRCL là kiểm chứng bổ sung
+
+Khởi động lại từ cùng mô hình nền 7B, không mang lịch sử từ chuỗi chính. Dùng [MRCL bản sửa dữ liệu 12/10/2026](https://huggingface.co/datasets/MaolinLuo/MRCL/tree/2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4) như **bộ dữ liệu và giao thức đánh giá**. Giữ thứ tự **MedBookVQA → Navigation → We-Math2.0 → Puzzle → FinMME**. Chuyển nguyên lịch V7, $K$, cách chấm nhóm, Cost và ngưỡng cổng. Không chọn lại theo test MRCL. Chạy ít nhất GRPO, RIF-RFT, RaPO, chỉ Text, hai Gain sau Text và MATC.
+
+- **Ưu tiên We-Math2.0 và FinMME.** Kiểm tra khả năng đọc hình học và chi tiết biểu đồ xen giữa nhiều bước suy luận. Phép thử chuyển miền có giá trị nhất là xem tín hiệu ở Geometry3K có lặp trên We-Math2.0 và mở rộng sang dữ liệu tài chính hay không.
+- **Navigation và Puzzle kiểm tra giới hạn.** Navigation có thể cải thiện nhờ học quy luật chuỗi hành động. Báo riêng đường 2–10 và 11–15 bước, cùng chênh lệch ảnh đúng và ảnh tráo. Puzzle đổi từ Jigsaw Assembly sang VisPuzzle nên tách lỗi chuyển phân phối khỏi quên task cũ. Theo dõi MedBookVQA xuyên suốt.
+- **Giữ [verifier của MRCL](https://huggingface.co/datasets/MaolinLuo/MRCL/blob/2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4/README.md#evaluation).** MedBookVQA và Puzzle chấm đúng đáp án. Navigation có thể thưởng tiền tố khi học, cổng và test yêu cầu đúng toàn đường. We-Math2.0 chấm từng ô. FinMME dùng dung sai số và nửa điểm cho tập đáp án đúng nhưng thiếu, không có lựa chọn sai. Các quy tắc này chỉ thuộc verifier chung. MATC không cần nhãn vị trí, luật đọc hình hay cách chọn token theo task.
+
+Báo riêng ma trận năm task, $\mathrm{MFT}=\tfrac15\sum_j a_{jj}$, $\mathrm{MFN}=\tfrac15\sum_j a_{5j}$, $\mathrm{MTA}=\tfrac15\sum_{j=1}^5\tfrac1{6-j}\sum_{i=j}^5 a_{ij}$ và Learn–Forget. Không trộn hai benchmark thành một điểm.
+
+**Giới hạn cần giữ khi viết paper.** MATC chỉ xét các nhóm đã định trước. Attention hoặc projector có thể mới là nút thắt. Lịch Text-First có thể chọn nhầm nhóm Text và không bao giờ lộ hướng Vision cần thiết. Làm phẳng ảnh có thể tạo đầu vào bất thường. Lịch sử dạng đường chéo có thể bỏ sót tương tác giữa các nhóm. Giữ nguyên trọng số ngoài mask không bảo đảm giữ nguyên hành vi. Cuối cùng, một phép xác nhận ngắn có thể ưu tiên nhóm học nhanh hơn nhóm tốt về lâu dài.
+
+---
+
+## Phụ lục A. Hàm mất mát và cách tính tín hiệu ảnh
+
+### A.1. Cùng một mục tiêu huấn luyện cho mọi ticket
+
+Với mỗi prompt $x_m=(I_m,Q_m)$, sinh $G$ chuỗi từ policy đầu batch. Đặt $\widehat A_{ms}=(r^{\rm train}_{ms}-\bar r^{\rm train}_m)/(\operatorname{std}_s(r^{\rm train}_{ms})+\epsilon_{\rm adv})$, dùng độ lệch chuẩn mẫu và $\epsilon_{\rm adv}=10^{-6}$. Dừng gradient qua advantage, policy sinh, policy tham chiếu và trọng số ảnh. Trong GRPO của V7, $N_X=\sum_{m,s} T_{ms}$ đếm token trả lời hợp lệ của toàn batch, $b_{msu}=\ell_{msu}(\theta_{\rm ref})-\ell_{msu}(\theta)$, $\kappa_{msu}=\exp(b_{msu})-b_{msu}-1$. Giữ $\theta_{\rm ref}$ ở đầu task cho các nhánh dùng chung GRPO.
 
 $$
-\rho_k = \frac{\mu_k^2}{\mu_k^2 + \sigma_k^2}
-= \frac{\mu_k^2}{\mu_k^2 + \sigma_{k, \mathrm{vis}}^2 + \sigma_{k, \mathrm{txt}}^2}.
+\begin{aligned}
+p_{msu}&=\min\left\{\tau_{msu}\widehat A_{ms},
+\operatorname{clip}(\tau_{msu},1-\epsilon_-,1+\epsilon_+)\widehat A_{ms}\right\},\\
+\mathcal L_X^q(\theta)&=\frac{1}{N_X}\sum_{m,s,u} w^q_{msu}
+\left[-p_{msu}+\beta_{\rm KL}\kappa_{msu}\right].
+\end{aligned}
 \tag{19}
 $$
 
-Từ (19) thấy ngay: mọi lượng phương sai thuần văn bản $\sigma_{k, \mathrm{txt}}^2 > 0$ đều làm giảm nghiêm ngặt $\rho_k$ khi $\mu_k \neq 0$.
+Dùng (6), $\epsilon_-=0{,}2$, $\epsilon_+=0{,}3$ và $\beta_{\rm KL}=0{,}01$. Cấu hình kiểm soát không dùng dual clipping. Mỗi bước dùng một batch on-policy mới. Tại $\theta=\theta_{\rm old}$, $\tau=1$, clipping chưa tác động. Cả học thật lẫn xác nhận dùng $q=0$. Vis dùng $q=w$ khi chấm điểm, kể cả ở số hạng KL. Mẫu số vẫn là số token hợp lệ. Kiểm tra phụ khi chỉ tái trọng số phần advantage nếu KL chi phối tại $\theta_*$.
 
-**Kỳ vọng lợi ích và dịch chuyển dưới chuẩn hóa RMS.** Xét quy tắc cập nhật chuẩn hóa theo căn momen bậc hai dừng (xấp xỉ tiền điều kiện cố định của Adam khi bộ ước lượng momen bậc hai hội tụ về $s_k^2$ và $\epsilon_A \to 0$):
+Đối chiếu [nhánh token trong mã MATC](MATC/src/matc_visual.py#L355) với `importance_sampling_level="token"`, `loss_type="bnpo"` và hệ số trên. Trước khi chạy, kiểm tra $w=1$ khôi phục cả loss lẫn gradient so với trainer độc lập khi có padding, EOS, độ dài khác nhau và KL. Gom tổng tử số và mẫu số trên các thiết bị trước khi chuẩn hóa.
+
+### A.2. Trọng số ảnh và trường hợp thiếu tín hiệu
+
+Đặt $a_{msu}=\min(\delta_{msu},\delta_{\max})$, $N_m=\sum_s T_{ms}$, $A_m=\sum_{s,u}a_{msu}$. Chỉ cộng token trả lời hợp lệ. Với $\epsilon_0>0$,
 
 $$
-\Delta v_{k, n} = \eta \frac{g_{k, n}}{\sqrt{s_k^2}},
-\qquad
-\Delta v_k^{(N)} = \sum_{n=1}^N \Delta v_{k, n} = \frac{\eta}{\sqrt{s_k^2}} \sum_{n=1}^N g_{k, n}.
+w_{msu}=(1-\varepsilon_w)\frac{N_ma_{msu}}{A_m+\epsilon_0}+\varepsilon_w.
 \tag{20}
 $$
 
-Lấy kỳ vọng tuyến tính của tổng $N$ bước:
+Đặt trọng số padding bằng 0. Khi $A_m>0$, trung bình trọng số là $(1-\varepsilon_w)A_m/(A_m+\epsilon_0)+\varepsilon_w$, gần 1 nếu $\epsilon_0$ đủ nhỏ. Khi $A_m=0$ và $\varepsilon_w=0$, chỉ tín hiệu Vis của prompt đó mất đi. Không loại prompt khỏi ước lượng Gain. Phải gom đủ các chuỗi của cùng prompt trước khi chuẩn hóa, kể cả khi phân tán qua nhiều thiết bị.
+
+Khi mọi $r^{\rm train}$ của một prompt bằng nhau, advantage bằng 0 nhưng KL vẫn có thể gây cập nhật nếu policy đã rời mốc tham chiếu. Báo riêng tỷ lệ nhóm không có tương phản đáp án, nhóm chỉ khác định dạng và nhóm có $A_m=0$. Nếu cả pha không có tương phản đáp án, để danh sách đề cử của pha đó rỗng và ghi nguyên nhân. Với prompt không ảnh, đặt $\delta=0$, giữ Gain của Text. Không tự thêm ảnh, nhãn thị giác hoặc luật riêng theo task.
+
+## Phụ lục B. Cơ sở của Gain và cổng xác nhận
+
+### B.1. Vì sao dùng hai phần mẫu độc lập?
+
+Xét phiên bản cũ của ước lượng bình phương trung bình. Lấy hai mẫu độc lập có xác suất bằng nhau nhận $+1$ và $-1$. Với phương sai mẫu hiệu chỉnh, $\hat\mu^2-\hat\sigma^2/2$ có các giá trị $(1,-1,-1,1)$ trên bốn kết quả đồng xác suất. Kỳ vọng bằng 0. Sau khi cắt mọi giá trị âm về 0, kỳ vọng bằng $1/2$. Nếu cộng trước khi cắt trên số tọa độ lẻ độc lập, cùng mẫu số dương, xác suất tổng dương vẫn bằng $1/2$. Do đó chỉ chuyển phép cắt ra ngoài tổng chưa đủ để nhận diện nhiễu.
+
+Ở (8), $\bar u_A$ là hàm của các batch gốc trên $A$, còn $\bar g_B^q$ được tính trên $B$ độc lập. Lấy kỳ vọng theo $B$ trước rồi theo $A$ cho (9a). Đổi vai và lấy trung bình bảo toàn kỳ vọng. Nếu $u=-\eta P g^0$ với $P$ cố định, đối xứng xác định dương, ta được $\mathbb E[\mathrm{Gain}_g]=\eta\|\mathbb E g_g^0\|_P^2/c_g$ khi $P$ tách theo nhóm. Với Adam thật chỉ dùng (9a), không suy ra đẳng thức bình phương này. Không dùng hai nửa của cùng một nhóm câu trả lời như hai batch độc lập.
+
+Gọi $f$ là loss surrogate gốc kỳ vọng với policy sinh và phân phối mẫu cố định ở điểm hiệu chuẩn. Nếu gradient $f$ có hằng số Lipschitz $L_f$ dọc bước thử của nhóm $g$ và đổi kỳ vọng với đạo hàm được, thì
 
 $$
-\mathbb{E}\big[\mu_k \Delta v_k^{(N)}\big]
-= \mu_k \frac{\eta}{\sqrt{s_k^2}} \sum_{n=1}^N \mathbb{E}[g_{k, n}]
-= \eta N \frac{\mu_k^2}{\sqrt{\mu_k^2 + \sigma_k^2}}
-= \eta N |\mu_k| \sqrt{\rho_k},
+\left|\mathbb E[f(\theta)-f(\theta+u_g)]-c_g\mathbb E[\mathrm{Gain}_g]\right|
+\le \tfrac12 L_f\,\mathbb E\|u_g\|^2 .
 \tag{21}
 $$
 
-chứng minh vế trái của (4). Tiếp theo, vì các biến ngẫu nhiên $\{g_{k, n}\}_{n=1}^N$ độc lập với kỳ vọng $\mu_k$ và phương sai $\sigma_k^2$, ta có $\mathbb{E}\big[\big(\sum_{n=1}^N g_{k, n}\big)^2\big] = \big(\mathbb{E}\sum_{n=1}^N g_{k, n}\big)^2 + \operatorname{Var}\big(\sum_{n=1}^N g_{k, n}\big) = N^2 \mu_k^2 + N \sigma_k^2$. Chia cho $s_k^2$ thu được:
+Đây là phần dư Taylor sau khi lấy kỳ vọng, với $u_g$ được nhúng vào không gian toàn mô hình và chỉ nhóm $g$ dịch chuyển. Nếu bước cắt qua điểm gãy của clipping và điều kiện trơn không còn đúng, không áp dụng (21). Cận này không chuyển sang reward sau nhiều bước hay nhóm đã được chọn cực đại. Đặc biệt, thay Gain bằng Vis sẽ đổi hàm mục tiêu trong cận.
+
+### B.2. Cổng so với chỉ Text bảo đảm điều gì?
+
+Dùng nguyên lý [kiểm định trung bình bị chặn bằng tích các hệ số không âm](https://doi.org/10.1093/jrsssb/qkad009). Điều kiện theo toàn bộ quá trình tạo danh sách và các checkpoint đã học thử. Giả sử các cụm xác nhận được lấy độc lập từ cùng phân phối mới, không ảnh hưởng đến huấn luyện, đề cử, số ứng viên hay siêu tham số. Với một ứng viên có $\mathbb E[d_{bm}]\le\delta_{\rm open}$, $x_{bm}\in[-1,1]$ và $\mathbb E[x_{bm}]\le0$.
+
+Với mọi $\beta$ đã chốt trong (14), từng thừa số không âm. Tính độc lập giữa các cụm cho
 
 $$
-\mathbb{E}\big[(\Delta v_k^{(N)})^2\big]
-= \frac{\eta^2}{s_k^2} \big( N^2 \mu_k^2 + N \sigma_k^2 \big)
-= \eta^2 \left( N^2 \frac{\mu_k^2}{s_k^2} + N \frac{\sigma_k^2}{s_k^2} \right)
-= \eta^2 \big( N^2 \rho_k + N (1 - \rho_k) \big),
+\mathbb E\!\left[\prod_{b=1}^n(1+\beta x_{bm})\right]
+=\prod_{b=1}^n(1+\beta\mathbb E[x_{bm}])\le1.
 \tag{22}
 $$
 
-chứng minh vế phải của (4).
+Lấy trung bình trên $\mathcal B$ được $\mathbb E[E_m]\le1$. Bất đẳng thức Markov cho xác suất $E_m\ge M/\alpha$ tối đa $\alpha/M$. Cộng xác suất trên các ứng viên không vượt biên cho kết luận ở §4.5. Có thể dùng cùng nhánh chỉ Text và cùng cụm xác nhận cho tất cả ứng viên. Không cần độc lập giữa các ứng viên.
 
-**Điều kiện để đóng băng thắng cập nhật ngây thơ.** Giả sử việc dịch chuyển tọa độ $k$ gây ra tổn thất bậc hai kỳ vọng trên các nhiệm vụ cũ bằng $\frac{1}{2} \Omega_{\mathrm{old}, k} \mathbb{E}[(\Delta v_k^{(N)})^2]$ với độ nhạy thật $\Omega_{\mathrm{old}, k} > 0$. Mức thay đổi hiệu năng ròng tổng hợp (tiếp thu mới trừ tổn thất cũ) so với phương án đóng băng ($\Delta v_k^{(N)} = 0$, hiệu năng ròng bằng $0$) là:
+Tính tích trong miền log để tránh tràn số. Nếu một thừa số bằng 0, tích tương ứng bằng 0. Nếu mẫu không độc lập hoặc đã dùng cổng để chỉnh tiếp đề cử, không viện dẫn bảo đảm này. Muốn kiểm soát qua cả chuỗi thì phân bổ $\alpha_t$ trước với $\sum_t\alpha_t\le\alpha_{\rm chuỗi}$ và dùng dữ liệu xác nhận mới tại mỗi lần quyết định. Ngưỡng cho từng lần riêng không cho bảo đảm đồng thời trên mọi seed và mọi biến thể.
+
+### B.3. Kiểm tra tối thiểu trước khi chạy VLM
+
+| Trường hợp | Kết quả cần thấy |
+|---|---|
+| Hai gradient dấu ngẫu nhiên độc lập | Điểm có dấu ở (8) có kỳ vọng 0 với bước theo dấu và gradient gốc trung bình 0. Trước đây cắt ở cấp tọa độ tạo trung bình dương. |
+| Gain của ba nhóm là $(a,2a,3a)$, chi phí cùng bằng 100 và $\lambda=1$ | (13) cho $(-0{,}5,0,0{,}5)$ với mọi $a>0$. Đổi $a$ không thể thay thế dữ liệu cho (14). |
+| Mọi sai khác xác nhận bằng 0, $\delta_{\rm open}\ge0$ | $E_m\le1$, không mở Vision. |
+| Một nửa sai khác bằng $+1$, một nửa bằng $-1$, biên 0 | Mỗi tích là $(1-\beta^2)^{n/2}\le1$, không mở Vision. |
+| Hai token hợp lệ, $\tau=1$, $\widehat A=1$ cho phép thử đơn vị, $\beta_{\rm KL}=0$ | Gradient của (19) theo hai log-xác suất là $(-1,0)$ với $w=(2,0)$ và $(-1/2,-1/2)$ với $w=(1,1)$. |
+| Điểm cuối ba task $(0{,}6,0{,}8,0{,}7)$, điểm đỉnh từ lúc học $(0{,}8,0{,}8,0{,}7)$, đường chéo $(0{,}7,0{,}75,0{,}7)$ | (18) cho AvgAcc 70%, FM $-6{,}67$ điểm phần trăm và Forget $+2{,}5$ điểm phần trăm. |
+| Text chỉ học định dạng, $D_i^\top(e_{l_*}-e_{l_0})=0$ từng mẫu | (4a) không cho tín hiệu mới dù điểm Text tăng. |
+
+### B.4. Kiểm tra độ nhạy của cổng bằng dữ liệu tổng hợp
+
+Để minh họa giới hạn cỡ mẫu, cho $d$ lần lượt nhận $+0{,}25$, $-0{,}25$ và 0 với xác suất $0{,}08+2\mu$, $0{,}08-2\mu$ và $0{,}84$, nên $\mathbb E[d]=\mu$. Đặt $M=2$, ngưỡng $M/\alpha=40$ và dùng cấu hình §5.1. Bảng ghi tỷ lệ **một ứng viên cố định** qua cổng trong 50.000 lần mô phỏng mỗi ô. Đây là kiểm tra số học trên phân phối giả định, không phải kết quả VLM hay xác suất sai trên cả chuỗi.
+
+| Số cụm | $\mu=0$ | $\mu=0{,}005$ | $\mu=0{,}01$ | $\mu=0{,}02$ |
+|---:|---:|---:|---:|---:|
+| 256 | 0,014% | 0,180% | 1,726% | 31,792% |
+| 512 | 0,102% | 2,296% | 19,680% | 93,656% |
+
+Với giả định này, ngay cả 512 cụm cũng thường bỏ sót mức tăng một điểm phần trăm. Vì vậy cần báo lợi ích trước cổng, tỷ lệ đóng nhầm và kết quả ở cuối nhiệm vụ. Nếu hiệu ứng nhỏ là trọng tâm, phải tăng số cụm độc lập hoặc ghi nhận rằng pilot chưa đủ sức phân biệt.
+
+~~~python
+import numpy as np
+
+for n in (256, 512):
+    for mu in (0, 0.005, 0.01, 0.02):
+        rng = np.random.default_rng(20261230)
+        p = [0.08 + 2*mu, 0.08 - 2*mu, 0.84]
+        win, lose, _ = rng.multinomial(n, p, size=50000).T
+        b = np.array([0.25, 0.5, 0.75, 1.0])[:, None]
+        log_e = win*np.log1p(b/4) + lose*np.log1p(-b/4)
+        passed = (np.exp(log_e).mean(axis=0) >= 40) & ((win-lose)/(4*n) > 0.005)
+        print(n, mu, round(100 * passed.mean(), 3))
+~~~
+
+## Phụ lục C. Độ nhạy, bước dự kiến và chi phí lưu trữ
+
+**Độ nhạy thị giác.** Với mỗi đường ảnh có $M_p$ token $z_r$ và tổng cộng $P$ đường, ghép các vector $\tilde z_r=z_r/(\sqrt{P M_p}\sqrt{\|z_r\|^2+\delta_Z^2})$, $\delta_Z>0$ cố định. Lấy $u$ có các phần tử Rademacher độc lập trên toàn vector đã ghép. Khi $\mathbb E[uu^\top]=\mathrm{Id}$,
 
 $$
-\mathcal{U}_{\mathrm{net}}(k)
-= \eta N |\mu_k| \sqrt{\rho_k}
-- \frac{1}{2} \Omega_{\mathrm{old}, k} \eta^2 \big( N^2 \rho_k + N(1 - \rho_k) \big).
+\mathbb E_u\|\nabla_{v_i}\langle u,\operatorname{vec}\widetilde Z\rangle\|^2
+=\operatorname{tr}(\widetilde D_i^\top\widetilde D_i)
+=\|\widetilde D_i\|_F^2 .
 \tag{23}
 $$
 
-Cố định $\eta, N, \Omega_{\mathrm{old}, k} > 0$ và $|\mu_k|$ bị chặn (hoặc cho $\sigma_{k, \mathrm{txt}}^2 \to \infty$, hay $|\mu_k| \to 0$): khi $\rho_k \to 0$, số hạng thứ nhất tiến tới $0$ trong khi số hạng thứ hai tiến tới $-\frac{1}{2} \Omega_{\mathrm{old}, k} \eta^2 N < 0$. Do đó tồn tại ngưỡng $\rho_k^\star > 0$ sao cho với mọi $\rho_k < \rho_k^\star$, $\mathcal{U}_{\mathrm{net}}(k) < 0$, tức **mở tham số này làm mô hình tệ hơn đóng băng**. Ngược lại, khử $\sigma_{k, \mathrm{txt}}^2$ giúp nâng $\rho_k$; nếu $\rho_k$ vượt ngưỡng $\rho_k^\star$ (khi $\eta$ đủ nhỏ sao cho $\eta \Omega_{\mathrm{old}, k} N < 2|\mu_k|/\sqrt{\rho_k}$), ta có $\mathcal{U}_{\mathrm{net}}(k) > 0$, vượt lên trên phương án đóng băng. $\square$
+Lấy trung bình **bình phương gradient của từng ảnh, từng phép chiếu** rồi chia $c_i$. Nếu dùng phép chiếu độc lập cho từng ảnh trong một batch và lấy gradient của tổng, các hạng chéo triệt tiêu theo kỳ vọng. Khi đó chia cho số ảnh, không chia cho bình phương số ảnh. Dự kiến 256 ảnh và hai phép chiếu mỗi ảnh, đo độ lặp lại giữa các seed. Chỉ chạy qua ViT và các giao diện cố định cần để dựng $\widetilde Z$.
 
-### B.2. Cơ sở Giảm Mục tiêu Cục bộ cho Điểm $\mathrm{Gain}_g$
+**Độ nhạy hành vi.** Dùng log xác suất của chuỗi lấy mẫu từ chính policy với quy tắc dừng và nhiệt độ đã định. Tích lũy trung bình bình phương gradient từng chuỗi như (10). Không thay bằng bình phương gradient trung bình của batch. Các tọa độ đang đóng vẫn cần được đo. Cả hai phép tính diễn ra khi còn quyền dùng dữ liệu của nhiệm vụ đó.
 
-Xét hàm mất mát minibatch $f_g(\mathbf{u})$ theo riêng đơn vị tham số $g$ khi giữ cố định các đơn vị khác, giả sử $\nabla f_g$ liên tục Lipschitz với hằng số $L_g > 0$. Với bước đi ngược gradient đã tiền điều kiện đường chéo $\delta \mathbf{u} = -\eta D_g^{-1} \mathbf{g}$ trong đó $D_g = \operatorname{diag}(d_{g1}, \dots, d_{gc_g}) \succ 0$ và $d_{\min, g} = \min_k d_{gk}$, bổ đề trơn bậc hai cho cận dưới mức giảm mất mát:
+**Thang đo và bộ nhớ.** Trong pilot, trước khi cộng lịch sử, chia từng loại thống kê của mỗi nhiệm vụ cho trung bình trên các tọa độ đủ điều kiện cùng nhánh, dùng trung bình có trọng số $c_i$ cho loại theo nhóm. Nếu trung bình bằng 0, giữ cả phần đó bằng 0. (10)–(11) định nghĩa đại lượng thô, (12) dùng bản đã chuẩn hóa trong cấu hình này. Cố định quy tắc qua mọi đối chứng. $\Omega^Z$ tốn một số mỗi nhóm Vision, $\Omega^\pi$ tốn một số mỗi tọa độ được theo dõi. Lưu thêm mặt nạ đã dùng nếu chọn chế độ tách rời. Chi phí bộ nhớ không tăng theo số nhiệm vụ đối với kiến trúc cố định, nhưng Fisher theo tọa độ có thể lớn. Báo số byte thực cho từng loại.
+
+**Một bước và nhiều bước.** Khi dự báo ảnh hưởng ngắn hạn dùng (9). Nếu muốn đối chiếu với mô hình có quán tính, chỉ trong chẩn đoán giữ mẫu số RMS $d$ cố định, reset moment đầu, giả sử các tín hiệu gốc độc lập có cùng $\mu,\sigma^2$. Với learning rate cố định, trọng số bước $h$ trong tổng cập nhật Adam hiệu chỉnh moment bậc nhất là $w_h=\sum_{n=h}^N (1-\beta_1)\beta_1^{n-h}/(1-\beta_1^n)$. Do $\sum_h w_h=N$,
 
 $$
-f_g(\mathbf{u}) - f_g(\mathbf{u} + \delta \mathbf{u})
-\ge -\mathbf{g}^\top \delta \mathbf{u} - \frac{L_g}{2} \|\delta \mathbf{u}\|_2^2
-\ge \eta \left( 1 - \frac{L_g \eta}{2 d_{\min, g}} \right) \sum_{k=1}^{c_g} \frac{g_k^2}{d_{gk}}.
+\mathbb E[\Delta^2]=\frac{\eta^2}{d^2}
+\left(N^2\mu^2+\sigma^2\sum_{h=1}^N w_h^2\right).
 \tag{24}
 $$
 
-Khi $0 < \eta \le d_{\min, g} / L_g$, hệ số trong ngoặc không nhỏ hơn $1/2$. Trong bối cảnh hiệu chuẩn nhiễu, thay $g_k^2$ trực tiếp bằng $\hat{v}_{gk}$ sẽ cộng cả phần phương sai nhiễu không tạo ra dịch chuyển trung bình có hướng vào điểm số; việc MATC thay tử số bằng ước lượng kỳ vọng bình phương đã khử chệch $\hat{\mu}_{gk, +}^2$ ở (9) tương ứng với đo độ giảm của *hàm mục tiêu quần thể kỳ vọng* $\mathbb{E}[f_g]$ dọc theo bước trung bình $-\eta D_g^{-1} \boldsymbol{\mu}_g$. Giống như mọi tiêu chí cục bộ trước huấn luyện, cận này tạo cơ sở xếp hạng giữa các đơn vị ứng viên chứ không bảo đảm toàn bộ quỹ đạo phi tuyến nhiều bước của Adam.
+Không cộng bất định ước lượng $\hat\mu$ như một nguồn dịch chuyển thật của optimizer. Khi moment, learning rate hoặc policy thay đổi, báo sai số so với quỹ đạo đo được. (24) không tham gia cổng.
 
-### B.3. Mệnh đề 2: Điểm mù Bậc nhất tại Đầu Nhiệm vụ và Sự Tách vai Nhờ $(\Omega^Z, \text{Text-First})$
+## Phụ lục D. Thuật toán và ràng buộc triển khai
 
-**Mệnh đề 2.** *Xét tại trạng thái đầu nhiệm vụ $(v^{(0)}, l^{(0)})$ ba đơn vị Vision $\mathbf{v}_a, \mathbf{v}_b, \mathbf{v}_c$ có cùng số tham số $c$: (a) $\mathbf{v}_a$ dư thừa hoàn toàn với $D_a(I) \equiv 0$; (b) $\mathbf{v}_b$ từng điều khiển đặc trưng quyết định của nhiệm vụ cũ $s < t$ với $\mathbb{E}_{I\sim\mathcal{D}_s}\|\widetilde{D}_b(I)\|_F^2 = \beta > 0$, nhưng trên nhiệm vụ hiện tại $D_b(I)^\top \nabla_{\operatorname{vec}(Z)} \log \pi_{l^{(0)}}(Y \mid Z_{v^{(0)}}(I), Q) \equiv \mathbf{0}$ với mọi $(I, Q) \in \mathcal{D}_t$ và mọi chuỗi $Y$; (c) $\mathbf{v}_c$ thỏa mãn $D_c(I)^\top \nabla_{\operatorname{vec}(Z)} \log \pi_{l^{(0)}}(Y \mid Z_{v^{(0)}}(I), Q) \equiv \mathbf{0}$ tại $l^{(0)}$, nhưng sau bước cập nhật ngôn ngữ $l^{(0)} \to l^{(T_0)}$ ta có $\mathbb{E}_{\mathcal{D}_t}[D_c(I)^\top \mathbf{e}_{l^{(T_0)}}(I, Q)] = \boldsymbol{\nu} \neq \mathbf{0}$ và $\Omega_{t, c}^Z = 0$ (hoặc nhỏ). Khi đó:*
+### D.1. Tập tham số được cập nhật
 
-1. *Mọi thuật toán hiệu chuẩn chỉ sử dụng các chuỗi rollout và đạo hàm bậc nhất thu tại $(v^{(0)}, l^{(0)})$ trên $\mathcal{D}_t$ đều quan sát vector gradient bằng $\mathbf{0}$ giống hệt nhau trên cả $\mathbf{v}_a, \mathbf{v}_b, \mathbf{v}_c$ (không thể phân biệt ba đơn vị tốt hơn đoán ngẫu nhiên).*
-2. *Trong MATC, thống kê $\Omega_{t, b}^Z \ge \beta > 0 = \Omega_{t, a}^Z$ tách riêng $\mathbf{v}_b$ là đơn vị có chi phí bảo toàn cao, còn hiệu chuẩn tại $(v^{(0)}, l^{(T_0)})$ cho gradient kỳ vọng $\boldsymbol{\nu} \neq \mathbf{0}$ trên $\mathbf{v}_c$ (vẫn bằng $\mathbf{0}$ trên $\mathbf{v}_a$), tách riêng $\mathbf{v}_c$ là đơn vị duy nhất có lợi ích học dương.*
+Một kênh MLP thường gồm hàng của phép chiếu vào, bias tương ứng nếu có và cột của phép chiếu ra. Với MLP có cổng, gom hàng gate, hàng up và cột down. Giữ attention, embedding, chuẩn hóa, projector và merger cố định trong cấu hình chính. Phép thử chỉ giao diện là đối chứng riêng. Nhóm theo chi phí thực tế, khóa quy tắc chia trước khi xem reward.
 
-*Chứng minh.* (1) Theo quy tắc dây chuyền trên từng token $u$, $\nabla_{\mathbf{v}_r} \ell_{msu}(v^{(0)}, l^{(0)})$ là tổ hợp tuyến tính của các tích $D_r(I_m)^\top \nabla_{\operatorname{vec}(Z)} \log \pi_{l^{(0)}}(y_{msu} \mid Z_{v^{(0)}}(I_m), Q_m, y_{ms,<u})$ (áp dụng cho cả chính sách hiện hành lẫn chính sách tham chiếu nếu tham chiếu cũng khởi tạo tại $\theta_{t-1}$). Theo giả thiết, tích này bằng $\mathbf{0}$ từng mẫu cho cả $r \in \{a, b, c\}$, nên toàn bộ thống kê bậc nhất và bậc hai của gradient hiệu chuẩn tại $(v^{(0)}, l^{(0)})$ đồng nhất bằng $0$ cho cả ba đơn vị. (2) Khẳng định thứ hai suy trực tiếp từ định nghĩa $\Omega_{t, i}^Z$ ở (11) và đạo hàm kỳ vọng (1) tại trạng thái $l^{(T_0)}$. $\square$
+Trong cấu hình tách rời, loại nhóm từng mở trước đây khỏi tập tự do và chia dung lượng còn lại theo số nhiệm vụ còn lại đã biết. Trong cấu hình tái sử dụng, mọi nhóm đều khả dụng và lịch sử tác động qua Cost. So hai chế độ riêng. Với luồng tách rời, chỉ ghi các nhóm trên đường học giữ lại, gồm Text đã học ở chặng đầu. Không đánh dấu các thử nghiệm bị loại là dung lượng đã dùng.
 
----
+Trên tọa độ bị khóa, triệt tiêu gradient, không áp dụng weight decay, xóa hoặc cô lập moment cũ và tránh thay đổi trọng số gốc do ép kiểu. Kiểm tra checkpoint trước và sau ở cùng kiểu dữ liệu, kể cả bản trọng số chính khi huấn luyện hỗn hợp chính xác. Tránh suy từ gradient bằng 0 sang đóng băng bitwise nếu chưa kiểm tra optimizer.
 
-## Phụ lục C. Chi tiết các Bộ Ước lượng Thống kê và Độ phức tạp
+### D.2. Thuật toán cho một nhiệm vụ
 
-### C.1. Làm trơn Trọng số Token Thị giác và Momen Hiệu chuẩn Hữu hạn Mẫu
+~~~text
+Đầu vào    Checkpoint đầu nhiệm vụ, thống kê lịch sử, tập tự do, dữ liệu mới
+           và các ngân sách đã khóa.
+1. Trên C_L, tính Gain và Cost cho Text bằng (7)–(12). Chọn L theo (13).
+2. Học T_0 bước chỉ trên L bằng loss gốc. Giữ trạng thái trọng số θ_*.
+3. Trên C_V, tách A và B. Tính các bước gốc, Gain, Vis và Cost tại θ_*.
+4. Lập danh sách theo (13), bỏ mask Vision rỗng và trùng. Khóa ứng viên.
+5. Từ θ_* với cùng khởi tạo optimizer, học H bước gốc cho L và từng L ∪ V_m.
+6. Nếu có ứng viên, mở D_gate một lần, so từng phương án với L bằng (14).
+   Giữ L nếu không có phương án đạt. Nếu có, giải hòa theo §4.5.
+7. Học tiếp N_T − T_0 − H bước với checkpoint và optimizer thắng.
+8. Cập nhật thống kê trên dữ liệu nhiệm vụ vừa học, giữ mask đã dùng nếu cần.
+   Loại các bản sao, dữ liệu và rollout khỏi trạng thái được chuyển sang task sau.
+Đầu ra     Một checkpoint, thống kê và thông tin dung lượng còn lại.
+~~~
 
-**Quy tắc chuẩn hóa trọng số token $w_{msu}^{\mathrm{vis}}$.** Từ độ lệch log-xác suất $\delta_{msu}$ ở (5), để tránh trường hợp một token cá biệt có logit cực đoan chiếm toàn bộ trọng số của câu hỏi $m$, ta chặn trên ở phân vị hoặc dùng hàm làm trơn tuyến tính có sàn nhỏ $\varepsilon_w \in [0, 0{,}1]$ trên các token trả lời hợp lệ của câu hỏi $m$:
+Nếu pha Text không có nhóm khả dụng, bỏ qua $T_0$ và trả số bước đó cho chặng còn lại. Nếu không có ứng viên Vision, bỏ phép so, học tiếp chỉ Text. Nếu cả hai rỗng thì giữ nguyên checkpoint và báo thiếu tín hiệu hoặc hết dung lượng. Khóa $H\le N_T-T_0$ theo lịch thực tế. Khi $L$ rỗng, đối chứng giữ nguyên mô hình trong cửa sổ xác nhận và không phát sinh bước cập nhật.
+
+<a id="implementation"></a>
+### D.3. Quan hệ với mã hiện có
+
+[Runner V7](MATC/run.py) dùng [GRPO theo token](MATC/scripts/v7/policy.py), [Gain có dấu và cổng xác nhận](MATC/scripts/v7/tickets.py) và [lịch Text-First](MATC/scripts/v7/train.py). Xem [hướng dẫn chạy](README.md) và [các phép đo chẩn đoán](MATC/README.md#diagnostics). Cần đối chiếu thêm split và verifier trước khi so số với bài gốc.
+
+**Gap 1.** Trên checkpoint đã giữ, đo độ trôi biểu diễn ảnh và thay đổi điểm theo từng task. Khi hiệu chuẩn, ghi riêng chi phí hành vi và biểu diễn, rồi đo mức thay đổi danh sách nếu chỉ dùng từng nguồn. Đây là cách xác định khi nào hai nguồn cung cấp thông tin khác nhau. E1 và E3 vẫn cần so mức quên ở cùng mức học mới.
+
+**Gap 2.** Đo tương phản đáp án và chênh lệch điểm giữa ảnh thật và ảnh tráo trên cùng câu hỏi trước và sau Text-First. Với từng ticket thử, ghi tỷ lệ trọng số Vision thực sự đổi sau khi ép về BF16 và chênh lệch điểm so với chỉ Text tại bước H. Sau khi khóa quyết định, đánh giá thêm trên các cụm ảnh mới riêng để phát hiện ứng viên có mức tăng quan sát dương nhưng trượt cổng. Các phép đo này không tham gia chọn ticket và chưa thay thế thư viện E2–E3 hoặc kiểm tra lợi ích cuối nhiệm vụ.
+
+Các script trong [pipeline cũ](MATC/scripts/MATC/run_matc.sh) và [kiểm tra số học cũ](check_proposal_v7.py) dùng phiên bản khác. Không dùng kết quả của chúng để xác nhận (8), (9) hay (14) ở bản này.
+
+## Phụ lục E. Khi nào cần quay lại thăm dò hai chiều?
+
+Nếu E2 cho thấy ticket Text đã chốt không làm xuất hiện tín hiệu, còn bảng E3 cho thấy cùng nhóm Vision học tốt khi ghép với một nhóm Text khác, kiểm tra [phép thăm dò đối tác của V6](luutru/proposal_v6.md#L264) như đối chứng bổ sung.
+
+Giữ lõi chung, chọn hai bó biên gốc $v_0,l_0$ và các bó ngoài mask $v_i,l_j$ cùng chi phí. Dùng bản sao và tập mới riêng để thử Text trước rồi chấm mọi lựa chọn Vision, sau đó đảo chiều. Với $Q^V_{i\mid j}$ là điểm có dấu của Vision sau khi thử Text $j$, dùng
 
 $$
-\tilde{\delta}_{msu} = \min\{\delta_{msu},\, \delta_{\max}\},
-\qquad
-w_{msu}^{\mathrm{vis}}
-=
-(1 - \varepsilon_w)
-\frac{Z_m \, \tilde{\delta}_{msu}}{\sum_{s'=1}^G \sum_{u'=1}^{|y_{ms'}|} \tilde{\delta}_{ms'u'} + \epsilon_0}
-+ \varepsilon_w.
+R^{L\to V}_{ij}=(Q^V_{i\mid j}-Q^V_{0\mid j})-(Q^V_{i\mid0}-Q^V_{0\mid0}).
 \tag{25}
 $$
 
-Khi toàn bộ câu trả lời trong câu hỏi $m$ hoàn toàn không phụ thuộc ảnh ($\tilde{\delta}_{msu} = 0\;\forall s, u$), số hạng đầu bằng $0$ và $w_{msu}^{\mathrm{vis}} = \varepsilon_w$ (với mặc định $\varepsilon_w = 0$ để triệt tiêu hẳn các mẫu không dùng ảnh khi hiệu chuẩn ViT). Khi có ít nhất một token nhạy ảnh và đặt $\varepsilon_w = 0$, trung bình trọng số trên $Z_m$ token đúng bằng $1$, giữ nguyên thang tổng quát của hàm mất mát câu hỏi.
+Đảo vai cho $R^{V\to L}$. Hiệu kép loại đóng góp cộng riêng trong bảng đo mở trễ. Không đồng nhất nó với lợi ích học chung ngay từ đầu. Đề cử trên dữ liệu thăm dò, khôi phục cùng checkpoint và kiểm tra bốn mask gốc, hai thay thế đơn và thay cả cặp bằng học chung. So với hiệu chuẩn lại và ghép ngẫu nhiên ở cùng GPU-giờ. Nếu đưa thêm ứng viên vào cổng thì khóa tất cả trước khi xem tập xác nhận và đếm đúng $M$. Trường hợp đổi cả ticket Text cần đối chứng chỉ Text tương ứng và phân bổ mức sai số cho toàn bộ các phép so.
 
-**Momen mẫu không chệch giữa các câu hỏi.** Với $n_{\mathrm{cal}} > 1$ câu hỏi hiệu chuẩn độc lập, gọi $g_{mgk}$ là tọa độ thứ $k$ của gradient câu hỏi $m$ trên đơn vị $g$ (đã tính gộp cả $G$ câu trả lời của câu hỏi đó nên không nhầm các câu trả lời cùng câu hỏi là mẫu độc lập). Trung bình và phương sai mẫu không chệch là:
-
-$$
-\hat{\mu}_{gk} = \frac{1}{n_{\mathrm{cal}}} \sum_{m=1}^{n_{\mathrm{cal}}} g_{mgk},
-\qquad
-\hat{\sigma}_{gk}^2 = \frac{1}{n_{\mathrm{cal}} - 1} \sum_{m=1}^{n_{\mathrm{cal}}} \big(g_{mgk} - \hat{\mu}_{gk}\big)^2.
-\tag{26}
-$$
-
-Vì $\mathbb{E}[\hat{\mu}_{gk}^2] = \mu_{gk}^2 + \operatorname{Var}(\hat{\mu}_{gk}) = \mu_{gk}^2 + \sigma_{gk}^2 / n_{\mathrm{cal}}$ và $\mathbb{E}[\hat{\sigma}_{gk}^2] = \sigma_{gk}^2$, hiệu $\hat{\mu}_{gk}^2 - \hat{\sigma}_{gk}^2 / n_{\mathrm{cal}}$ là ước lượng không chệch chính xác của $\mu_{gk}^2$; phép cắt dưới tại $0$ trong phương trình (8) đảm bảo tính không âm khi cỡ mẫu hữu hạn.
-
-### C.2. Ước lượng Rademacher Hutchinson cho Độ nhạy Biểu diễn Ảnh $\Omega^Z$
-
-**Chuẩn hóa biểu diễn ảnh đầu ra ViT.** Với ảnh $I$ tạo ra $M$ vector token thị giác $\mathbf{z}_1(I), \dots, \mathbf{z}_M(I) \in \mathbb{R}^{d_Z}$ đi vào bộ giải mã (nếu kiến trúc có thêm $L_{\mathrm{ds}}$ nhánh chiếu trung gian kiểu DeepStack thì ghép nối các tập token đã chuẩn hóa riêng theo từng nhánh với trọng số đều $1/\sqrt{L_{\mathrm{ds}}+1}$), ta chuẩn hóa từng token về chuẩn đơn vị để không phụ thuộc thang biên độ tuyệt đối rồi chia cho $\sqrt{M}$ để đồng nhất trọng số giữa các ảnh có độ phân giải khác nhau:
-
-$$
-\tilde{\mathbf{z}}_r(I) = \frac{1}{\sqrt{M}} \frac{\mathbf{z}_r(I)}{\sqrt{\|\mathbf{z}_r(I)\|_2^2 + \delta_Z^2}},
-\qquad
-\widetilde{Z}_v(I) = \big[\tilde{\mathbf{z}}_1(I), \dots, \tilde{\mathbf{z}}_M(I)\big]^\top.
-\tag{27}
-$$
-
-**Tính không chệch và cách tính bằng 1 lượt ViT-backward.** Lấy $K_{\mathrm{rad}}$ vector ngẫu nhiên độc lập $\mathbf{u}^{(q)} \sim \operatorname{Unif}(\{\pm 1\}^{M d_Z})$ ($q = 1, \dots, K_{\mathrm{rad}}$, thực tế chỉ cần $K_{\mathrm{rad}} = 1$ hoặc $2$ khi lấy trung bình qua vài trăm ảnh). Xét vô hướng $h^{(q)}(v; I) = \langle \mathbf{u}^{(q)}, \operatorname{vec}(\widetilde{Z}_v(I)) \rangle$. Đạo hàm của nó theo đơn vị Vision $\mathbf{v}_i$ là $\nabla_{\mathbf{v}_i} h^{(q)}(v; I) = \widetilde{D}_i(I)^\top \mathbf{u}^{(q)}$. Vì $\mathbb{E}[\mathbf{u}^{(q)} (\mathbf{u}^{(q)})^\top] = I_{M d_Z}$, kỳ vọng bình phương chuẩn Euclid của đạo hàm này là:
-
-$$
-\mathbb{E}_{\mathbf{u}^{(q)}} \Big[ \big\| \nabla_{\mathbf{v}_i} h^{(q)}(v; I) \big\|_2^2 \Big]
-= \mathbb{E}_{\mathbf{u}^{(q)}} \Big[ \operatorname{tr}\!\big( \widetilde{D}_i(I)^\top \mathbf{u}^{(q)} (\mathbf{u}^{(q)})^\top \widetilde{D}_i(I) \big) \Big]
-= \operatorname{tr}\!\big( \widetilde{D}_i(I)^\top \widetilde{D}_i(I) \big)
-= \big\| \widetilde{D}_i(I) \big\|_F^2.
-\tag{28}
-$$
-
-Nhờ đồng nhất thức (28), trên tập mẫu $n_F$ ảnh $\{I_m\}_{m=1}^{n_F}$ ở cuối nhiệm vụ $s$, bộ ước lượng thực tế chỉ là:
-
-$$
-\widehat{F}_{s, i}^Z
-=
-\frac{1}{c_i \, n_F \, K_{\mathrm{rad}}}
-\sum_{m=1}^{n_F} \sum_{q=1}^{K_{\mathrm{rad}}}
-\Big\| \nabla_{\mathbf{v}_i} \big\langle \mathbf{u}_{m}^{(q)}, \operatorname{vec}(\widetilde{Z}_v(I_m)) \big\rangle \Big\|_2^2.
-\tag{29}
-$$
-
-**Phân tích chi phí tính toán và lưu trữ.** Việc tính (29) **không chạy qua LLM và không sinh chuỗi văn bản**: ta chỉ chạy luồng `model.visual(I_m)` và truyền ngược đạo hàm vô hướng qua riêng bộ mã hóa ảnh (thường nhỏ hơn LLM từ $5$ đến $20$ lần về số tham số và ngắn hơn hàng chục lần về chiều dài chuỗi token). Về bộ nhớ lưu trữ qua các nhiệm vụ, mỗi đơn vị kênh Vision $i$ chỉ lưu đúng **một số thực dấu phẩy động** $\Omega_{t, i}^Z$ (với vài chục nghìn kênh MLP trong ViT, tổng dung lượng dưới $1\text{ MB}$). Để đưa $\Omega_{t, i}^Z$ và $\Omega_{t, ik}^\pi$ về cùng đơn vị đo không thứ nguyên trong công thức (12) mà không phụ thuộc quy ước chuẩn hóa logits hay độ dài chuỗi, mỗi đại lượng $F_s^\pi$ và $F_s^Z$ có thể được chia cho trung bình cộng trên các tọa độ Vision trước khi cộng tích lũy (hoặc hấp thụ tỷ lệ vào hệ số $\gamma_Z$).
-
-### C.3. Dự báo Dịch chuyển $\widehat{\Delta^2}_{gk}(N)$ có Quán tính Bộ tối ưu
-
-Ở công thức cơ bản (4), ta xét bước không quán tính để làm nổi bật bản chất SNR. Khi triển khai với Adam có hệ số momen bậc nhất $\beta_1 \in [0, 1)$ được khởi tạo lại ở đầu chặng $N$ bước và giữ cố định mẫu số chuẩn hóa $d_{gk}$ từ hiệu chuẩn, trọng số tích lũy của nhiễu bước thứ $h \in \{1, \dots, N\}$ lên tổng dịch chuyển cuối chặng là $w_h(N) = \sum_{n=h}^N \frac{(1 - \beta_1)\beta_1^{n-h}}{1 - \beta_1^n}$, với tổng năng lượng quán tính $E(N) = \sum_{h=1}^N w_h(N)^2$ (khi $\beta_1 = 0$, $w_h(N) = 1$ nên $E(N) = N$). Cộng cả dịch chuyển kỳ vọng có hướng, phương sai nhiễu qua các minibatch tương lai và bất định khi ước lượng trung bình từ $n_{\mathrm{cal}}$ mẫu hiệu chuẩn (tương tự khai triển momen trong IAT+), bình phương dịch chuyển dự báo của tọa độ $k$ trong đơn vị $g$ là:
-
-$$
-\widehat{\Delta^2}_{gk}(N)
-=
-\eta^2
-\left[
-N^2 \frac{\hat{\mu}_{gk, +}^2}{d_{gk}^2}
-+
-E(N) \frac{\hat{\sigma}_{gk}^2}{n_{\mathrm{batch}} \, d_{gk}^2}
-+
-N^2 \frac{\hat{\sigma}_{gk}^2}{n_{\mathrm{cal}} \, d_{gk}^2}
-\right].
-\tag{30}
-$$
-
-Thay $\beta_1 = 0$ ($E(N) = N$), $\epsilon_A \to 0$ và $n_{\mathrm{cal}} \to \infty$ vào (30) thu lại đúng dạng gọn $\eta^2(N^2 \hat{\rho}_{gk} + N(1 - \hat{\rho}_{gk}))$ của phương trình (4) trong chính văn.
-
----
-
-## Phụ lục D. Bộ giải Chọn Ticket và Thuật toán Tổng thể
-
-### D.1. Bài toán Phân bổ có Ràng buộc và Quy tắc Xử lý Mất Tương phản Phần thưởng
-
-**Bài toán chọn cho từng nhánh.** Để giữ dung lượng cân đối giữa các vị trí độ sâu trong mạng và giữa các nhiệm vụ trong chuỗi $T$ nhiệm vụ, mỗi nhánh $M \in \{L, V\}$ tại nhiệm vụ $t$ có trần tổng số tham số được cấp $K_{t, M}$ và trần theo từng tầng/mô-đun $K_{t, M, \ell}$ (ví dụ chia đều phần dung lượng còn trống $\lceil n_{t, \ell}^{\mathrm{free}} / (T - t + 1) \rceil$ khi dùng chế độ ticket tách rời cứng).
-
-- Với **nhánh Text** tại Bước 1 (chân trời $N_T$), ta chuẩn hóa điểm theo trung vị dương trong nội bộ nhánh Text: $\widetilde{\mathrm{Gain}}_j^L = \mathrm{Gain}_j^L(N_T) / \operatorname{med}_+(\mathrm{Gain}^L)$, $\widetilde{\mathrm{Cost}}_j^L = \mathrm{Cost}_j^L(N_T) / \operatorname{med}_+(\mathrm{Cost}^L)$, đặt $\mathrm{Score}_j^L = \widetilde{\mathrm{Gain}}_j^L - \lambda_L \widetilde{\mathrm{Cost}}_j^L$, và chọn tập đơn vị tự do có $\mathrm{Gain}_j^L > 0$ tối đa hóa tổng điểm có trọng số kích thước $\sum_{j \in \mathcal{S}_t^L} c_j \mathrm{Score}_j^L$ dưới hai trần $K_{t, L}$ và $K_{t, L, \ell}$ (bằng cách duyệt tham lam theo thứ tự $\mathrm{Score}_j^L$ giảm dần và bỏ qua đơn vị vượt trần tầng).
-- Với **nhánh Vision** tại Bước 2 (chân trời $N_V = N_T - T_0$), ta lọc trước tập đạt chuẩn qua Cổng chọn lọc an toàn $\mathcal{E}_t^V$ ở phương trình (14) ($\mathrm{Gain}_i^V(N_V) > 0$ và $\mathrm{Score}_i^V > \tau_{\mathrm{gate}}$), sau đó duyệt giảm dần theo $\mathrm{Score}_i^V$ trong nội bộ $\mathcal{E}_t^V$ dưới hai trần $K_{t, V}$ và $K_{t, V, \ell}$:
-
-$$
-\max_{\mathcal{S}_t^V \subseteq \mathcal{E}_t^V}
-\sum_{i \in \mathcal{S}_t^V} c_i \, \mathrm{Score}_i^V
-\quad \text{s.t.} \quad
-\sum_{i \in \mathcal{S}_t^V} c_i \le K_{t, V},
-\quad
-\sum_{i \in \mathcal{S}_t^V \cap \mathcal{P}_{V,\ell}} c_i \le K_{t, V, \ell} \;\;\forall \ell.
-\tag{31}
-$$
-
-Vì mọi phần tử ngoài $\mathcal{E}_t^V$ đã bị loại từ trước, nghiệm thu được luôn có tổng số tham số thực tế $\le K_{t, V}$ và tự động bằng $\emptyset$ khi $\mathcal{E}_t^V = \emptyset$.
-
-**Kiểm tra tương phản phần thưởng.** Trong RLVR nhóm (GRPO/GSPO), nếu cả $G$ câu trả lời của một câu hỏi đều đúng hoặc đều sai thì $\widehat{A}_{ms} = 0$ (ngoại trừ thành phần phạt KL nhỏ). Giống quy ước an toàn của IAT+, mỗi pha hiệu chuẩn yêu cầu có ít nhất một số lượng tối thiểu câu hỏi có độ tương phản phần thưởng ($\operatorname{std}_s(R_{ms}) > 0$); nếu lô hiệu chuẩn đầu tiên chưa có tương phản, thuật toán lấy thêm tối đa $R_{\max}$ lô hiệu chuẩn mà không cập nhật mô hình trước khi kết luận thiếu tín hiệu và giữ ticket rỗng cho nhánh đó.
-
-### D.2. Thuật toán Tổng thể (Algorithm 1)
-
-```text
-Thuật toán 1: Modality-Aware Ticket Calibration (MATC) cho Nhiệm vụ t
-──────────────────────────────────────────────────────────────────────────────────────────
-Đầu vào: Trọng số đầu task θ_{t-1} = (v^{(0)}, l^{(0)}); dữ liệu task hiện tại D_t;
-         thống kê lịch sử (Ω_t^π, Ω_t^Z); tập đơn vị tự do (F_t^V, F_t^L);
-         tổng số bước N_T, bước khởi động Text T_0, trần dung lượng (K_{t,L}, K_{t,V}).
-Đầu ra:  Trọng số cuối task θ_t; thống kê cập nhật (Ω_{t+1}^π, Ω_{t+1}^Z).
-
-1:  // --- Bước 1: Hiệu chuẩn & thích nghi khởi động nhánh Text ---
-2:  Sinh rollout tại (v^{(0)}, l^{(0)}) trên n_cal câu hỏi từ D_t (không cập nhật trọng số).
-3:  Thu gradient toàn chuỗi g_{mj}^{txt}; tính Gain_j^L(N_T) theo (9) và Cost_j^L(N_T) theo (12).
-4:  Chọn ticket ngôn ngữ S_t^L ⊆ F_t^L theo điểm chuẩn hóa Score_j^L dưới trần K_{t,L}.
-5:  Huấn luyện RLVR thưa chỉ trên S_t^L (khóa toàn bộ ViT và phần ngoài S_t^L) trong T_0 bước
-    để thu trạng thái ngôn ngữ đã thích nghi bộ đọc (v^{(0)}, l^{(T_0)}).
-
-6:  // --- Bước 2: Hiệu chuẩn khử pha loãng & lọc an toàn nhánh Vision ---
-7:  Đặt N_V ← N_T - T_0. Sinh rollout hiệu chuẩn mới tại (v^{(0)}, l^{(T_0)}) trên D_t.
-8:  Với mỗi rollout, chạy 1 lượt forward làm phẳng ảnh Z̄_v(I_m) để tính δ_{msu} theo (5)
-    và trọng số w_{msu}^{vis} theo (25); thu gradient khử pha loãng g_{mi}^{vis} theo (6).
-9:  Tính Gain_i^V(N_V) theo (9), Cost_i^V(N_V) theo (12) và điểm ròng Score_i^V theo (13).
-10: Lọc tập đạt chuẩn E_t^V theo Cổng an toàn (14); giải (31) để chọn ticket thị giác S_t^V
-    (nếu E_t^V = ∅ thì S_t^V = ∅, giữ ViT đóng băng).
-
-11: // --- Bước 3: Huấn luyện thưa đồng thời & cập nhật bộ nhớ không replay ---
-12: Khởi tạo lại trạng thái Adam trên ticket mới; huấn luyện RLVR thưa trên S_t^V ∪ S_t^L
-    trong N_V bước còn lại (weight_decay = 0 và triệt tiêu gradient ngoài S_t^V ∪ S_t^L) → thu θ_t.
-13: Nếu t < T:
-14:     Lấy mẫu rollout on-policy từ θ_t trên D_t để cộng tích lũy Ω_{t+1}^π theo (10).
-15:     Chạy ước lượng Rademacher chỉ qua ViT trên ảnh D_t để cộng tích lũy Ω_{t+1}^Z theo (29).
-16: Xóa toàn bộ dữ liệu và rollout của D_t; trả về θ_t và (Ω_{t+1}^π, Ω_{t+1}^Z).
-```
-
----
-
-## Phụ lục E. Mở rộng cho Khóa Lẫn nhau Hai chiều (Bidirectional Partner Probing)
-
-Trong chính văn (Mục 4.4), lịch `Text-First` giải quyết điểm mù đọc ảnh với chi phí bằng $0$ bước huấn luyện bỏ đi, dựa trên giả thiết nhánh Text có thể tự cải thiện bước đầu nhờ các đặc trưng thị giác đã có sẵn rồi kéo theo sự thay đổi của bộ lọc đọc $\mathbf{e}_l$. Phụ lục này ghi lại phương án mở rộng cho trường hợp biên **khóa lẫn nhau hai chiều (*mutual deadlock*)**: tồn tại cặp đơn vị $(\mathbf{v}_i, \mathbf{l}_j)$ nằm ngoài ticket ban đầu mà chỉ khi *một trong hai* được mở thử trước để làm thay đổi đối tác cụ thể ở nhánh kia thì lợi ích phối hợp mới xuất hiện.
-
-**Sàng lọc tương tác cặp với chi phí tuyến tính.** Giả sử quanh ticket cơ sở $(\mathcal{S}_0^V, \mathcal{S}_0^L)$ ta xét một danh sách nhỏ gồm $n_V$ bó ứng viên thay thế ở Vision $\{\mathbf{v}_1, \dots, \mathbf{v}_{n_V}\}$ (so với bó biên $\mathbf{v}_0 \in \mathcal{S}_0^V$) và $n_L$ bó ứng viên thay thế ở Text $\{\mathbf{l}_1, \dots, \mathbf{l}_{n_L}\}$ (so với bó biên $\mathbf{l}_0 \in \mathcal{S}_0^L$), tất cả đều đã vượt qua kiểm tra trần rủi ro lịch sử $\mathrm{Cost}$. Duyệt trực tiếp mọi cặp đòi hỏi $O(n_V n_L)$ quỹ đạo huấn luyện thử. Thay vào đó, ta có thể ước lượng ma trận tương tác mở trễ chỉ bằng $O(n_V + n_L)$ lượt thử ngắn hai bước trên bản sao:
-
-1. *Chiều Text $\to$ Vision:* Với mỗi lựa chọn Text $b \in \{0, 1, \dots, n_L\}$, tạm khóa vị trí Vision đang xét, cập nhật một bước trên bản sao với bó Text $\mathbf{l}_b$, tính bước cập nhật dự kiến $\mathbf{u}_{a \mid b}$ ở bước hai cho *toàn bộ* ứng viên Vision $a \in \{0, \dots, n_V\}$ trong cùng một lượt lan truyền ngược, rồi chấm điểm khớp hướng trên lô câu hỏi độc lập $\mathcal{D}_{\mathrm{eval}}$ bằng tích vô hướng $Q_{a \mid b}^V = \langle \hat{\mathbf{p}}_a^V, \mathbf{u}_{a \mid b} \rangle$ (với $\hat{\mathbf{p}}_a^V$ là policy gradient khử pha loãng của phần thưởng kỳ vọng).
-2. *Chiều Vision $\to$ Text:* Đổi vai hai nhánh với $a \in \{0, 1, \dots, n_V\}$ để thu bảng điểm $Q_{b \mid a}^L$ bằng đúng $n_V + 1$ lượt tương tự.
-
-**Hiệu bốn ô và xác nhận không suy giảm.** Từ hai bảng điểm, độ thay đổi giá trị tương đối khi ghép cặp $(i, j)$ so với lựa chọn gốc $(0, 0)$ được đo bằng hiệu kép (*difference-in-differences*):
-
-$$
-R_{ij}^{L \to V} = \big(Q_{i \mid j}^V - Q_{0 \mid j}^V\big) - \big(Q_{i \mid 0}^V - Q_{0 \mid 0}^V\big),
-\qquad
-R_{ij}^{V \to L} = \big(Q_{j \mid i}^L - Q_{0 \mid i}^L\big) - \big(Q_{j \mid 0}^L - Q_{0 \mid 0}^L\big).
-\tag{32}
-$$
-
-Phép trừ kép triệt tiêu đóng góp cộng tính riêng của từng nhánh để cô lập phần lợi ích chỉ xuất hiện khi đúng cặp $(i, j)$ đi cùng nhau (trong động lực gradient trơn bước nhỏ với gradient ban đầu của nhánh nhận gần $0$, $R_{ij}$ tỉ lệ thuận với tương tác phần thưởng học chung nhiều bước ở bậc dẫn đầu). Cặp ứng viên đứng đầu chỉ được chấp nhận thay vào ticket chính thức nếu sau một chặng học chung xác nhận ngắn từ cùng điểm xuất phát, bốn cấu hình $\{(0,0), (i,0), (0,j), (i,j)\}$ cho thấy cặp $(i,j)$ đạt phần thưởng xác nhận cao hơn cấu hình gốc $(0,0)$ mà không vượt ngân sách chi phí can nhiễu (12). Nhờ bước xác nhận bao gồm cả $(0,0)$, phần mở rộng này đảm bảo không làm giảm chất lượng so với ticket cơ sở của MATC, nhưng do phát sinh chi phí huấn luyện bản sao nên chỉ được xem là mô-đun mở rộng cho các miền tác vụ có hiện tượng khóa lẫn nhau mạnh.
+Nếu không xuất hiện lợi ích phụ thuộc đúng đối tác và đúng ảnh, giữ phương pháp đơn giản hơn. Nếu cả hai nhánh đều đứng yên, việc thử thêm đối tác chưa chắc tạo ra tín hiệu. Không dùng mô-đun này để khẳng định đã xử lý mọi điểm mù.

@@ -115,6 +115,35 @@ Dùng GRPO on-policy một bước với LR `1e-6`, KL `0.01` so với đầu ta
 
 Prompt yêu cầu `<think>...</think>` và `\boxed{...}`. Train dùng 90% điểm đáp án và 10% định dạng. Cổng và test chỉ dùng điểm đáp án lấy từ khung. [Bộ chấm của runner](scripts/v7/policy.py) chuẩn hóa chữ, khoảng trắng, số và phân số đơn giản, có xử lý từng ô We-Math2 và dung sai FinMME. Không chạy biểu thức do model sinh. Bộ chấm này có thể bỏ sót các biểu thức tương đương mà [bộ chấm gốc](https://github.com/zhhvvv/rft_vs_sft/blob/c97d5639a931324e9e4ff8ec1e1c4fb3a46c83d4/EasyR1/examples/reward_function/math.py) chấp nhận. Chưa kiểm chứng toàn bộ ảnh MRCL. So sánh với số công bố cần đối chiếu thêm các khác biệt này.
 
+<a id="diagnostics"></a>
+### 7. Đo chẩn đoán mà vẫn giữ nguyên MATC
+
+```bash
+python run.py train --download --benchmark p1 --backbone 3b --profile fast --diagnostics
+python run.py report runs/p1-3b-matc-fast-s42-diag
+```
+
+Khi chạy tiếp, dùng `python run.py train --benchmark p1 --backbone 3b --profile fast --diagnostics --resume`. Với dữ liệu mẫu cục bộ, có thể kiểm tra nhanh qua `python run.py train --benchmark p1 --backbone 3b --profile smoke --sample --diagnostics` sau `python run.py data --benchmark p1 --sample`. Thư mục mặc định khi đó có đuôi `-sample-diag`.
+
+**Chi phí.** Các lệnh `plan` và `train` nhận `--diagnostics` hoặc `--diag-images N` với N từ 2 trở lên. Giới hạn mặc định cho mỗi nhóm ảnh là 4/32/128 theo `smoke/fast/main`. Probe trước và sau Text dùng tối đa số ảnh calibration Vision. Ở ICML7 fast, MATC có thể sinh thêm 4.928 câu trên dự toán 30.576 câu và chạy thêm forward ViT để đo drift. `reports[].diagnostics` lưu số token, câu sinh, câu bị cắt và thời gian của các lượt suy luận phụ. Tổng chi phí đã bao gồm các lượt này. Ước lượng ở mục 4 áp dụng khi tắt đo.
+
+**Đọc theo từng task.** Trong `results.json`, mở `reports[i].diagnostics`. Điểm và tỷ lệ JSON trong thang 0–1, chênh lệch có thể âm. `report` đổi các chênh lệch điểm sang điểm phần trăm (pp).
+
+| Phép đo | Diễn giải |
+|---|---|
+| `before_text`, `after_text` | Cùng câu hỏi từ phần hiệu chuẩn Vision, G rollout, nhiệt độ 1, cùng seed. `zero`, `full`, `mixed` đếm nhóm có mọi đáp án 0, mọi đáp án 1 hoặc có điểm đáp án khác nhau. Các trường `*_rate` chia cho số ảnh. `constant_partial` tách nhóm cùng điểm từng phần. `format_only` đếm nhóm chỉ khác định dạng, có thể trùng nhóm toàn sai. |
+| `image_gap` hay D_img | Điểm đáp án với ảnh thật trừ điểm khi xoay vòng ảnh giữa các câu hỏi. Xem cả hai điểm và `extracted`. Tráo ảnh có thể tạo đầu vào lạ. Tăng D_img riêng lẻ chưa xác nhận ticket được xếp tốt hơn. |
+| `trials.gain`, `trials.vis` | Sau H bước của từng ứng viên, `vision_update` so sánh đúng các tọa độ ViT được mở với ViT đầu task. `master_fraction` và `model_fraction` là tỷ lệ thực sự đổi ở FP32 và dtype model. Có thêm chuẩn L2. Nếu cả hai ứng viên trùng mask, chỉ còn một dòng. Khi không có ứng viên, xem `skip` trong báo cáo task hoặc calibration. |
+| `trials.*.cost` | Tổng chi phí dự kiến và từng phần `pi` (hành vi), `z` (biểu diễn). `overlap_fraction` là phần kênh của đề cử thật còn nằm trong mask nếu xếp lại với duy nhất nguồn phạt đó. Mask xếp lại chỉ được đếm, không tham gia học hoặc quyết định mở. Cần ablation huấn luyện mới kết luận được tác động lên quên. |
+| `trials.*.gate` và `audit` | Điểm chỉ Text, điểm ứng viên, chênh lệch và số cụm thắng/hòa/thua. Sau khi khóa quyết định, chấm lại tại H bước trên các ảnh khác cùng task, mỗi ảnh một prompt, số lần sinh như cổng. Loại mọi ảnh của calibration, cổng, các bước học đến H và nhóm ảnh dành cho neo. Các ảnh từ tập học có thể được dùng ở chặng học sau. Khi thiếu ảnh, `audit_skip` giải thích vì sao. |
+| `drift.<task>` | Sau khi chốt checkpoint cuối task, đo trung bình bình phương khoảng cách giữa đặc trưng ảnh đã chuẩn hóa ở đầu và cuối task trên ảnh test duy nhất của các task đã học. `accuracy_delta` lấy từ hai hàng liên tiếp của ma trận đánh giá trên toàn split đang dùng. Dữ liệu test chỉ đi vào báo cáo. |
+
+**Thống kê calibration.** Trong `reports[i].text_cal.gradient` và `vision_cal.gradient`, `rms` đo biên độ gradient theo tọa độ. Đặt S là tích vô hướng giữa gradient trung bình hai nửa A, B và E là trung bình bình phương chuẩn gradient minibatch. `signed_snr` bằng S/(E−S), trả về `null` nếu mẫu số không dương. S có thể âm do nhiễu hữu hạn. Đây là ước lượng theo minibatch của từng pha. Text và Vision dùng checkpoint và tập câu hỏi khác nhau, nên cần E2 ghép cặp để kết luận về bất đối xứng. `vision_cal.batches[].top10_share` đo tỷ phần tổng độ nhạy tuyệt đối của 10% token nhạy nhất mỗi chuỗi trước khi cắt và chuẩn hóa. Loại padding, làm tròn số token lên, báo riêng số chuỗi có tổng độ nhạy bằng 0.
+
+**Đọc tỷ lệ cổng từ chối.** `diagnostic_summary` tổng hợp theo ứng viên thực sự được thử. Với mỗi tập `gate` và `audit`, mẫu số là số ứng viên có điểm trung bình cao hơn chỉ Text trên tập đó. Tử số đếm các ứng viên trong nhóm này trượt cổng thật. Ứng viên qua cổng nhưng thua khi giải hòa được tính là qua. Mẫu số bằng 0 cho `null`. Tỷ lệ trên audit là thống kê mô tả ngắn hạn, chịu nhiễu lấy mẫu. Để kết luận cổng từ chối nhầm ticket có lợi dài hạn cần đánh giá độc lập và theo dõi đến cuối task như [E3](../proposal_v7.md#e3).
+
+Các probe dùng RNG tách biệt và không thay đổi loss, ngưỡng cổng, mask, số bước giữ lại hay thứ tự prompt. Lệnh này chưa thực hiện toàn bộ E1–E3, gồm so Vision-only với Text-only ở cùng Learn, thư viện thay thế ticket hai chiều và huấn luyện dài cho nhánh bị loại.
+
 ---
 
 ## Pipeline MRCL và Qwen3-VL cũ

@@ -14,6 +14,8 @@ from src.matc_visual import (
     normalize_visual_features,
 )
 
+from .diagnostics import concentration, contrast
+
 INSTRUCTION = (
     "\nReason inside <think>...</think>. Then put the final answer alone in "
     r"\boxed{...}. Follow the requested answer type inside the box."
@@ -240,6 +242,8 @@ class Policy:
             "format_only": int((~changed & (fmt.amax(1) != fmt.amin(1))).sum()),
             "reward": float(rewards.mean()),
         }
+        if self.a.diagnostics:
+            stats.update(contrast(acc, fmt))
         weights = None
         total = sum(map(len, answers))
         if vis:
@@ -256,6 +260,8 @@ class Policy:
                         raise RuntimeError("Visual intervention did not run")
                     delta[idx, : y.size(1)] = (lp - flat).abs()
                     valid[idx, : y.size(1)] = mask
+                if self.a.diagnostics:
+                    stats.update(concentration(delta, valid))
                 weights = compute_visual_token_weights(delta, valid, group_size=g)
                 stats["zero_visual"] = int(
                     (weights.reshape(len(prompts), -1).sum(1) == 0).sum()
