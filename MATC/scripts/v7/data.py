@@ -246,7 +246,8 @@ def prepare(args):
         ]
         if not args.keep_raw:
             for path, _ in paths:
-                path.unlink(missing_ok=True)
+                if path.suffix == ".zip":
+                    path.unlink(missing_ok=True)
         return task, ans
 
     summary = {t: {"train": [], "test": []} for t in SEQUENCES[args.benchmark]}
@@ -299,6 +300,12 @@ def read_data(args):
                 not args.sample and len(rows) != meta["counts"][split]
             ):
                 raise ValueError("Incomplete index")
+            if getattr(args, "profile", None) == "full" or getattr(
+                args, "raw_prompts", False
+            ):
+                from .mrcl import originals
+
+                originals(base, meta, task, split, rows)
             random.Random(f"{args.seed}/{task}/{split}").shuffle(rows)
             bag[task] = rows
     # Only the split builder sees IDs from test. No test label is consulted during selection.

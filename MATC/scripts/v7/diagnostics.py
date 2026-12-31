@@ -7,7 +7,12 @@ from statistics import mean
 
 import torch
 
-from src.matc_visual import normalize_visual_features
+from src.matc_visual import extract_visual_tensors, normalize_visual_features
+
+
+def visual_outputs(z):
+    pool, deep = extract_visual_tensors(z)
+    return normalize_visual_features(pool, deep, [len(pool)])
 
 
 @contextmanager
@@ -219,8 +224,16 @@ def drift(p, rows):
                 inputs["pixel_values"].to(tower.dtype),
                 grid_thw=inputs["image_grid_thw"],
             )
-            return normalize_visual_features(z, [], [len(z)])[0]
+            return visual_outputs(z)
 
-        diff = features(p.visual) - features(p.ref.model.visual)
-        distances.append(float(diff.square().sum()))
+        current = features(p.visual)
+        original = features(p.ref.model.visual)
+        distances.append(
+            float(
+                sum(
+                    (x - y).square().sum()
+                    for x, y in zip(current, original, strict=True)
+                )
+            )
+        )
     return {"images": len(rows), "d_z": mean(distances) if distances else None}

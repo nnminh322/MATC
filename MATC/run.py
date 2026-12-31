@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-GPU MATC V7 launcher. Planning and data prep do not import Torch."""
+"""MATC V7 launcher for a CUDA GPU or torchrun. Planning and data prep do not import Torch."""
 
 import argparse
 import json
@@ -12,11 +12,14 @@ from scripts.v7.data import ROOT, SEQUENCES, catalog, prepare, read_data
 # prompt batch, group size, train steps per task (None = one pass, min 64),
 # cal per modality, gate images, draws/image, test limit, history size, generation cap, image tokens
 PROFILES = {
+    "full": (32, 8, None, 128, 512, 4, 0, 256, 2048, 512),
     "smoke": (2, 2, 3, 4, 4, 1, 4, 1, 64, 128),
     "fast": (8, 4, 64, 32, 128, 2, 128, 16, 256, 256),
     "main": (16, 8, None, 128, 512, 4, 0, 256, 1024, 512),
 }
 MODELS = {size: f"Qwen/Qwen2.5-VL-{size.upper()}-Instruct" for size in ("3b", "7b")}
+
+MODELS.update({f"q3-{s}b": f"Qwen/Qwen3-VL-{s}B-Instruct" for s in (4, 8)})
 
 
 def integer(v):
@@ -29,6 +32,9 @@ def integer(v):
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
+    from scripts.v7.experiments import add_commands
+
+    add_commands(sub, integer)
     report = sub.add_parser(
         "report", help="Summarize a run with --diagnostics (CPU only)"
     )
@@ -37,7 +43,7 @@ def arguments(argv=None):
         ("data", "Download, verify and index the pinned dataset"),
         ("check", "Inspect local splits and verify images"),
         ("plan", "Estimate work without a GPU or a download"),
-        ("train", "Train and evaluate on a single CUDA GPU"),
+        ("train", "Train and evaluate on CUDA"),
     ]:
         s = sub.add_parser(name, help=help_text)
         s.add_argument(
@@ -76,7 +82,7 @@ def arguments(argv=None):
             "--backbone",
             type=str.lower,
             choices=MODELS,
-            help="Qwen2.5-VL-Instruct, default 3b (main 7b)",
+            help="3b/7b = Qwen2.5-VL, q3-4b/q3-8b = Qwen3-VL",
         )
         s.add_argument(
             "--model-path", help="Use local HF weights of the specified size"
@@ -84,11 +90,20 @@ def arguments(argv=None):
         s.add_argument("--seed", type=int, default=42)
         s.add_argument(
             "--method",
-            choices=["matc", "text", "recal"],
+            choices=["matc", "text", "recal", "raw2", "answer", "dense"],
             default="matc",
             help="recal tests only raw Gain after Text",
         )
+        s.add_argument("--lr", type=float)
+        s.add_argument("--epochs", type=float)
+        s.add_argument("--reward", choices=["v7", "mrcl"])
         for flag in (
+            "batch",
+            "group",
+            "h",
+            "cal",
+            "gate",
+            "draws",
             "steps",
             "max-new-tokens",
             "image-tokens",
@@ -117,10 +132,28 @@ def arguments(argv=None):
             s.add_argument("--output-dir", type=Path)
             s.add_argument("--resume", action="store_true")
     a = p.parse_args(argv)
-    if a.command in ("data", "report"):
+    if a.command in ("data", "report", "audit", "branch", "table"):
         return a
     if a.sample and a.profile != "smoke":
         p.error("--sample requires --profile smoke")
+    full = a.profile == "full"
+    if full and a.benchmark != "mrcl":
+        p.error("full is the MRCL protocol. Use --benchmark mrcl")
+    if full and a.eval_limit:
+        p.error("full always evaluates the whole test set")
+    if a.reward == "mrcl" and not full:
+        p.error("MRCL reward requires --profile full")
+    if a.method == "dense" and (not full or a.diagnostics or a.diag_images):
+        p.error("dense is a full-profile baseline without ticket probes")
+    if a.steps and a.epochs is not None:
+        p.error("Select --steps or --epochs")
+    if a.epochs is not None and (not math.isfinite(a.epochs) or a.epochs <= 0):
+        p.error("epochs must be positive")
+    a.lr = a.lr if a.lr is not None else (5e-6 if full else 1e-6)
+    if not math.isfinite(a.lr) or a.lr <= 0:
+        p.error("lr must be positive")
+    a.reward = a.reward or ("mrcl" if full else "v7")
+    a.backbone = a.backbone or ("q3-4b" if full else None)
     a.backbone = a.backbone or ("7b" if a.profile == "main" else "3b")
     a.model = a.model_path or MODELS[a.backbone]
     fields = [
@@ -138,17 +171,33 @@ def arguments(argv=None):
     for k, v in zip(fields, PROFILES[a.profile]):
         if getattr(a, k, None) is None:
             setattr(a, k, v)
+    if a.group < 2 or a.cal % (2 * a.batch):
+        p.error("G >= 2 and --cal must be divisible by 2 x --batch")
+    if a.epochs:
+        a.steps = None
     a.diagnostics = a.diagnostics or a.diag_images is not None
-    a.diag_images = a.diag_images or {"smoke": 4, "fast": 32, "main": 128}[a.profile]
-    a.h = 1 if a.profile == "smoke" else 4
-    a.gen_batch = a.gen_batch or (8 if a.backbone == "7b" else 16)
-    a.micro_batch = a.micro_batch or (1 if a.backbone == "7b" else 2)
+    a.diag_images = (
+        a.diag_images or {"smoke": 4, "fast": 32, "main": 128, "full": 128}[a.profile]
+    )
+    a.h = a.h or (1 if a.profile == "smoke" else 4)
+    a.gen_batch = (
+        a.gen_batch
+        or (4 if full or a.backbone.startswith("q3") else None)
+        or (8 if a.backbone == "7b" else 16)
+    )
+    a.micro_batch = (
+        a.micro_batch
+        or (1 if full or a.backbone.startswith("q3") else None)
+        or (1 if a.backbone == "7b" else 2)
+    )
     if a.diag_images < 2:
         p.error("--diag-images must be at least 2 for the image permutation")
+    if full and a.image_tokens < 128:
+        p.error("full requires >=128 image tokens")
     if a.image_tokens < 4:
         p.error("Use at least 4 image tokens")
-    if a.steps and a.steps <= a.h:
-        p.error(f"Set --steps >= {a.h + 1} for a complete trial")
+    if a.steps and a.steps < a.h + math.ceil(0.15 * a.steps):
+        p.error("Allow enough steps for the text stage and the whole trial")
     if a.command == "train":
         suffix = "-sample" if a.sample else ""
         if a.diagnostics:
@@ -162,7 +211,11 @@ def arguments(argv=None):
     return a
 
 
-def schedule(a, n):
+def schedule(a, n, task=None):
+    if getattr(a, "epochs", None):
+        return math.ceil(a.epochs * n / a.batch)
+    if a.profile == "full" and not a.steps:
+        return 300 if task == "MedBookVQA" else 600
     return a.steps or max(64, math.ceil(n / a.batch))
 
 
@@ -171,7 +224,9 @@ def plan(a):
     source = catalog(a.benchmark)
     tr, te = read_data(a) if a.local else ({}, {})
     size = steps = gate = evaluations = 0
-    candidates = {"matc": 2, "text": 0, "recal": 1}[a.method]
+    candidates = {"matc": 2, "text": 0, "recal": 1, "raw2": 2, "answer": 2, "dense": 0}[
+        a.method
+    ]
     for t in tasks:
         files = source[t]["files"]
         size += sum(
@@ -185,7 +240,7 @@ def plan(a):
             n, ntest = min(n, 256), min(ntest, 64)
         fit = len(tr[t]["fit"]) if tr else max(1, n - 2 * a.cal - a.gate)
         hold = len(tr[t]["gate"]) if tr else a.gate
-        ns = schedule(a, fit)
+        ns = schedule(a, fit, t)
         steps += ns
         gate += hold * (candidates + 1) * a.draws if candidates else 0
         evaluations += len(te[t]) if te else min(ntest, a.eval_limit or ntest)
@@ -199,6 +254,10 @@ def plan(a):
         "history": k * a.history,
         "evaluation": (k + 1) * evaluations,
     }
+    if a.method == "dense":
+        work["calibration"] = work["history"] = 0
+    if a.method == "raw2":
+        work["calibration"] += k * a.cal * a.group
     if a.diagnostics:
         work["text_probe"] = 4 * k * min(a.diag_images, a.cal) * a.group
         work["audit"] = (
@@ -210,12 +269,13 @@ def plan(a):
     count = sum(work.values())
     avg = min(
         a.max_new_tokens,
-        a.mean_tokens or {"smoke": 48, "fast": 128, "main": 192}[a.profile],
+        a.mean_tokens
+        or {"smoke": 48, "fast": 128, "main": 192, "full": 512}[a.profile],
     )
     rates = (
         [a.tokens_per_sec]
         if a.tokens_per_sec
-        else ([200, 50] if a.backbone == "7b" else [600, 150])
+        else ([200, 50] if a.backbone != "3b" else [600, 150])
     )
     if a.from_run:
         cfg = json.loads((a.from_run / "config.json").read_text())
@@ -249,6 +309,7 @@ def plan(a):
     print(
         f"Batch {a.batch} x G={a.group} | gen {a.gen_batch} | backward {a.micro_batch} | cap {a.max_new_tokens} | image tokens {a.image_tokens}"
     )
+    print(f"lr={a.lr:g} reward={a.reward} H={a.h} full test={not a.eval_limit}")
     print("Projected completions incl. all candidates:", work)
     print(
         f"{count:,} completions x {avg:.1f} mean tokens. Times exclude setup and downloads."
@@ -295,6 +356,10 @@ def check(a):
 
 def main():
     a = arguments()
+    if a.command in ("audit", "branch", "table"):
+        from scripts.v7.experiments import execute
+
+        return execute(a)
     if a.command == "report":
         from scripts.v7.report import show
 
@@ -307,11 +372,16 @@ def main():
         return plan(a)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    if a.download:
-        prepare(a)
+    from scripts.v7 import parallel
     from scripts.v7.train import train
 
+    parallel.init(a)
+    if a.download and not parallel.rank():
+        prepare(a)
+    parallel.barrier()
     train(a, schedule)
+    if parallel.world() > 1:
+        parallel.dist.destroy_process_group()
 
 
 if __name__ == "__main__":

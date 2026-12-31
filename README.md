@@ -1,5 +1,39 @@
 # MATC V7 · Hướng dẫn chạy từ A đến Z
 
+## MRCL · chạy lại checkpoint 3B và lập bảng Qwen3-VL-4B
+
+Chạy từ thư mục `MATC/` có `run.py`. Server dùng repo cũ có thể cập nhật ngay tại đây. Nếu cài mới, làm mục 1–2 bên dưới trước.
+
+```bash
+git pull --ff-only origin main
+source .venv-v7/bin/activate
+python -m pip install -r requirements-v7.txt
+RUN=/data/matc/runs/mrcl-3b-matc-fast-s42
+ls "$RUN"/{config.json,results.json,ticket-0{1..5}.pt}
+```
+
+**Chẩn đoán trước.** Lệnh đầu chỉ đánh giá lại T0–T5, so 256 với 1.024 token, ảnh đúng với ảnh tráo và prompt trả lời ngắn. Lệnh sau khôi phục đến trước Puzzle, chạy lại chặng Text của riêng Puzzle và theo dõi cả các ứng viên Vision bị loại.
+
+```bash
+python run.py audit "$RUN" --caps 256 1024 --modes original shuffle short
+python run.py branch "$RUN" --task Puzzle --horizons 4 8 16 32
+```
+
+Xem `$RUN-audit/audit.md` và `$RUN-branch-4/branches.md`, trong đó `$RUN` là đường dẫn đã đặt. Các file log ZIP không chứa trọng số. Cần thư mục checkpoint trên server. [Hướng dẫn chi tiết cho từng phép đo](MATC/README.md#mrcl-replay).
+
+**Một lệnh cho bảng đầy đủ** trên một GPU. Script tải dữ liệu, chạy tuần tự MATC và năm đối chứng, tự tiếp tục từng run khi gọi lại cùng lệnh. Nên dùng tmux. Đọc dự toán RAM và SSD cho hàng dense trước khi khởi chạy.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 GPUS=1 SEEDS=42 bash scripts/mrcl_full.sh
+```
+
+Để chạy MATC trước rồi bổ sung các hàng khác, dùng `METHODS=matc bash scripts/mrcl_full.sh`. Để chia cùng batch trên tám GPU của một máy, dùng `CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 GPUS=8 OUT=runs/mrcl-8gpu bash scripts/mrcl_full.sh`. Cần cùng số GPU khi resume. Giữ cùng `OUT` và cấu hình khi bổ sung hàng. Không dùng chung thư mục giữa các cấu hình khác nhau.
+
+- Mặc định dùng Qwen3-VL-4B-Instruct, 300 bước cho MedBookVQA và 600 bước cho mỗi task sau, 32 prompt × 8 rollout mỗi bước, LR 5e-6, tối đa 2.048 token sinh. Test đủ 6.258 prompt ở mỗi mốc với prompt và evaluator MRCL. Mô hình 4B phải bắt đầu từ trọng số gốc. Ticket 3B chỉ dùng được với đúng backbone 3B.
+- `runs/mrcl-full-q3-4b/matc-s42/live.md` cập nhật sau từng task. `table-s42.md` ở thư mục cha cập nhật sau từng hàng hoàn tất. `table.md` tổng hợp sau mỗi seed. Điểm công bố của CPO nằm riêng. Chỉ các hàng tự chạy cùng giao thức tham gia so thắng/thua.
+- Hàng `dense` mở cả LLM, ViT và merger, dùng nhiều RAM hệ thống và SSD. Với máy chưa đủ tài nguyên, chọn `METHODS="matc text recal raw2 answer"`. [Cấu hình, tài nguyên và khác biệt so với CPO](MATC/README.md#mrcl-full).
+
+
 MATC chọn các kênh MLP để cập nhật khi học liên tục trên mô hình Vision–Language. Mỗi task bắt đầu bằng việc học Text. Sau đó MATC thử các ticket Vision và chỉ giữ nhánh vượt qua phép so với tiếp tục học Text trên một tập ảnh riêng.
 
 **Lượt đầu trên một GPU 96 GB** nên chạy Geometry3K để kiểm tra cài đặt, sau đó chạy `icml7` với Qwen2.5-VL-7B-Instruct và `fast`. Mục 1–5 là đường chạy chính. Mục 6–8 hướng dẫn tiếp tục sau khi ngắt, đọc bảng kết quả và lập lịch dài.

@@ -9,7 +9,9 @@ from statistics import mean
 import torch
 
 from . import diagnostics as diag
+from . import parallel as dp
 from .data import catalog, read_data, write_json
+from .dense import DenseAdam
 from .policy import Policy
 from .tickets import (
     SparseAdam,
@@ -20,11 +22,15 @@ from .tickets import (
     groups,
     new_history,
     parameters,
+    propose,
+    restore_patch,
     update_history,
 )
 
 
 def save(path, obj):
+    if dp.rank():
+        return
     tmp = path.with_suffix(".tmp")
     torch.save(obj, tmp)
     tmp.replace(path)
@@ -87,6 +93,8 @@ class Run:
         return info
 
     def log(self, event, **kw):
+        if dp.rank():
+            return
         line = json.dumps(dict(event=event, **kw, **self.time_info()), allow_nan=False)
         print(line, flush=True)
         with (self.out / "events.jsonl").open("a") as f:
@@ -103,10 +111,15 @@ class Run:
         vals = []
         for j, (name, rows) in enumerate(te.items()):
             torch.manual_seed(self.a.seed + 900000 + j)
+            nrows = len(rows)
+            before = self.policy.tokens, self.policy.completions, self.policy.truncated
+            rows = rows[dp.rank() :: dp.world()]
             scores = []
             chunk = 64 * self.a.gen_batch
             for pos in range(0, len(rows), chunk):
-                _, part = self.policy.sample(rows[pos : pos + chunk], 0.5)
+                _, part = self.policy.sample(
+                    rows[pos : pos + chunk], 0.0 if self.a.profile == "full" else 0.5
+                )
                 scores.append(part)
                 if len(rows) > chunk:
                     self.log(
@@ -115,13 +128,20 @@ class Run:
                         done=min(pos + chunk, len(rows)),
                         total=len(rows),
                     )
-            acc, fmt, rate = torch.cat(scores).mean(0).tolist()
+            if dp.world() > 1:
+                dp.sum_counts(self.policy, before)
+            sums = (
+                torch.cat(scores).sum(0)
+                if scores
+                else torch.zeros(3, device=self.policy.device)
+            )
+            acc, fmt, rate = (dp.sum_tensor(sums) / nrows).tolist()
             vals.append(acc)
             self.log(
                 "test",
                 after=len(self.matrix),
                 task=name,
-                n=len(rows),
+                n=nrows,
                 accuracy=acc,
                 format=fmt,
                 extracted=rate,
@@ -133,9 +153,9 @@ class Run:
             return
         a = self.a
         for i in range(start, end):
-            torch.manual_seed(seed + i)
+            torch.manual_seed(seed + i + dp.rank() * 10000000)
             prompts = [fit[(i * a.batch + j) % len(fit)] for j in range(a.batch)]
-            batch, stat = self.policy.rollout(prompts)
+            batch, stat = dp.fit_batch(self.policy, prompts)
             self.policy.backward(batch)
             norm = opt.step()
             if i == start or (i + 1) % 10 == 0 or i + 1 == end:
@@ -182,11 +202,11 @@ class Run:
         candidates, info["text_cal"] = calibrate(
             p, text, parts["text"], self.history, self.budget, False
         )
-        lm = candidates.get("gain", ({}, 0.0))[0]
+        lm = dp.shared(candidates.get("gain", ({}, 0.0))[0])
         warm = math.ceil(0.15 * n) if lm else 0
         info["warm"] = warm
         self.log("text_ticket", **info["text_cal"])
-        opt = SparseAdam(p.model, self.gs, lm)
+        opt = SparseAdam(p.model, self.gs, lm, lr=a.lr)
         if a.diagnostics:
             diagnostics = info["diagnostics"] = {"trials": {}}
             panel = parts["vision"][: a.diag_images]
@@ -207,16 +227,16 @@ class Run:
             )
         proposals = {}
         if a.method != "text" and parts["gate"]:
-            torch.manual_seed(seed + 200000)
-            proposals, info["vision_cal"] = calibrate(
-                p, vision, parts["vision"], self.history, self.budget, True
+            proposals, info["vision_cal"] = propose(
+                p, vision, parts["vision"], self.history, self.budget, seed + 200000
             )
+            proposals = dp.shared(proposals)
             self.log("vision_tickets", **info["vision_cal"])
         else:
             info["skip"] = "text_only" if a.method == "text" else "insufficient_gate"
         winner = "text"
         if not proposals:
-            opt = SparseAdam(p.model, self.gs, lm, prior)
+            opt = SparseAdam(p.model, self.gs, lm, prior, lr=a.lr)
             step = warm
         else:
             masks = {"text": lm, **{k: lm | v for k, (v, _) in proposals.items()}}
@@ -230,7 +250,7 @@ class Run:
             # Lock all proposals and train each branch before looking at the held-out scores.
             for key, mask in masks.items():
                 star.apply()
-                candidate = SparseAdam(p.model, self.gs, mask, prior)
+                candidate = SparseAdam(p.model, self.gs, mask, prior, lr=a.lr)
                 self.learn(candidate, fit, warm, step, seed)
                 trials[key] = candidate
             answers = {}
@@ -246,6 +266,7 @@ class Run:
                 {k: answers[k] for k in proposals},
                 {k: r for k, (_, r) in proposals.items()},
             )
+            winner, info["gate"] = dp.shared((winner, info["gate"]))
             if a.diagnostics:
                 # The actual decision is locked. No diagnostic value enters decide() or Adam.
                 audit = diag.audit_panel(parts, a, warm, step - warm)
@@ -292,7 +313,10 @@ class Run:
 
     def task(self, i, task, parts, evaluation):
         p = self.policy
-        n = self.schedule(self.a, len(parts["fit"]))
+        n = self.schedule(self.a, len(parts["fit"]), task)
+        if n < math.ceil(0.15 * n) + self.a.h:
+            raise ValueError("Trial extends beyond task budget")
+        dense = self.a.method == "dense"
         seed = self.a.seed + (i + 1) * 1000000
         activate(p.model, set())
         p.ref = copy.deepcopy(p.model.eval()).requires_grad_(False)
@@ -301,19 +325,36 @@ class Run:
         if saved and saved["task"] == task:
             self.restore_counts(saved["stats"])
             step, info = saved["step"], saved["info"]
-            opt = SparseAdam(p.model, self.gs, info["mask"], saved["master"])
+            opt = (
+                DenseAdam(p.model, self.a.lr, saved["master"])
+                if dense
+                else SparseAdam(
+                    p.model, self.gs, info["mask"], saved["master"], lr=self.a.lr
+                )
+            )
             opt.apply()
             if opt.opt:
                 opt.opt.load_state_dict(saved["adam"])
             del saved
             self.log("resume", task=task, step=step)
+        elif dense:
+            opt = DenseAdam(p.model, self.a.lr)
+            step = 0
+            info = {
+                "task": task,
+                "steps": n,
+                "winner": "dense",
+                "mask": {},
+                "opened_parameters": sum(x.numel() for x in p.model.parameters()),
+            }
+            self.log("begin", task=task, steps=n)
         else:
             opt, info, step = self.select(parts, n, seed)
             self.save_progress(opt, info, step)
         self.learn(opt, parts["fit"], step, n, seed, info)
         save(
             self.out / f"ticket-{i + 1:02}.pt",
-            {"mask": info.pop("mask"), "master": opt.master()},
+            {"mask": info.pop("mask"), "master": opt.master(), "dense": dense},
         )
         if self.a.diagnostics:
             measurements = info["diagnostics"]
@@ -329,8 +370,8 @@ class Run:
         del opt
         activate(p.model, set())
         torch.manual_seed(seed + 400000)
-        info["history_images"] = update_history(
-            p, self.branches, self.history, parts["fit"]
+        info["history_images"] = (
+            0 if dense else update_history(p, self.branches, self.history, parts["fit"])
         )
         info["history_bytes"] = sum(
             x.nbytes for vals in self.history.values() for x in vals.values()
@@ -351,8 +392,13 @@ class Run:
         if len(self.matrix) == len(tasks) + 1:
             result["percent"] = metrics(self.matrix)
         save(self.out / "last.pt", dict(**result, history=self.history))
-        write_json(self.out / "results.json", result)
-        (self.out / "progress.pt").unlink(missing_ok=True)
+        if not dp.rank():
+            from .table import live
+
+            write_json(self.out / "results.json", result)
+            live(self.out, tasks, self.matrix, self.reports)
+            (self.out / "progress.pt").unlink(missing_ok=True)
+        dp.barrier()
         self.log(
             "checkpoint",
             tasks_completed=len(self.reports),
@@ -368,22 +414,23 @@ class Run:
             self.matrix = state["accuracy"]
             self.history = state.pop("history")
             self.restore_counts(state["stats"])
-            write_json(self.out / "results.json", state)
+            if not dp.rank():
+                write_json(self.out / "results.json", state)
             for i in range(len(self.reports)):
                 patch = load(self.out / f"ticket-{i + 1:02}.pt")
-                SparseAdam(
-                    self.policy.model, self.gs, patch["mask"], patch["master"]
-                ).apply()
+                restore_patch(self.policy.model, self.gs, patch)
+                del patch
             self.log("restored", tasks_completed=len(self.reports))
         else:
             torch.manual_seed(self.a.seed)
-            update_history(
-                self.policy,
-                self.branches,
-                self.history,
-                tr[tasks[0]]["fit"],
-                anchor=True,
-            )
+            if self.a.method != "dense":
+                update_history(
+                    self.policy,
+                    self.branches,
+                    self.history,
+                    tr[tasks[0]]["fit"],
+                    anchor=True,
+                )
             self.evaluate(te)
             self.persist(tasks)
         for i, task in enumerate(tasks):
@@ -420,6 +467,10 @@ def configure(a, device, revision):
             )
         old = json.loads(cfg.read_text())
         # Older checkpoints predate the optional probes.
+        old.setdefault("world_size", 1)
+        old.setdefault("lr", 1e-6)
+        old.setdefault("epochs", None)
+        old.setdefault("reward", "v7")
         old.setdefault("diagnostics", False)
         if not a.diagnostics:
             old.setdefault("diag_images", a.diag_images)
@@ -444,35 +495,65 @@ def train(a, schedule):
         )
     free, total = torch.cuda.mem_get_info()
     print(
-        f"{torch.cuda.get_device_name(0)} | free {free / 2**30:.1f}/{total / 2**30:.1f} GiB",
+        f"{torch.cuda.get_device_name()} | free {free / 2**30:.1f}/{total / 2**30:.1f} GiB",
         flush=True,
     )
-    floor = 76 if a.backbone == "7b" else 42
+    floor = 76 if a.backbone in ("7b", "q3-8b") else 42
     if free < floor * 2**30:
         raise SystemExit(
             f"Insufficient free VRAM for preset. Free at least {floor} GiB or use 3b."
         )
-    from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
+    # Older indexes need a few pinned MRCL JSON files. Only rank zero fetches them.
+    if dp.rank():
+        dp.barrier()
     tr, te = read_data(a)
+    if not dp.rank():
+        dp.barrier()
     if (a.output_dir / "config.json").exists() and not a.resume:
         raise SystemExit("Existing run. Use --resume or set a new --output-dir.")
-    torch.manual_seed(a.seed)
-    processor = AutoProcessor.from_pretrained(
-        a.model, use_fast=False, min_pixels=4 * 28**2, max_pixels=a.image_tokens * 28**2
-    )
     try:
-        model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            a.model,
-            torch_dtype=torch.bfloat16,
-            device_map={"": 0},
-            attn_implementation="sdpa",
-        )
-        if (sum(p.numel() for p in model.parameters()) > 5e9) != (a.backbone == "7b"):
-            raise SystemExit("Local checkpoint size does not match --backbone")
-        configure(a, torch.cuda.get_device_name(0), model.config._commit_hash)
+        model, processor = load_backbone(a)
+        dp.barrier()
+        if not dp.rank():
+            configure(a, torch.cuda.get_device_name(), model.config._commit_hash)
+        dp.barrier()
         Run(a, Policy(model, processor, a), schedule).execute(tr, te)
     except torch.cuda.OutOfMemoryError as e:
         raise SystemExit(
             "CUDA OOM. Free the GPU, reduce --gen-batch and --micro-batch. Use --resume if config.json exists. Changing token caps requires a new output directory."
         ) from e
+
+
+def load_backbone(a, revision=None):
+    from transformers import (
+        AutoProcessor,
+        Qwen2_5_VLForConditionalGeneration,
+        Qwen3VLForConditionalGeneration,
+    )
+
+    torch.manual_seed(a.seed)
+    q3 = a.backbone.startswith("q3")
+    patch = 32 if q3 else 28
+    cls = Qwen3VLForConditionalGeneration if q3 else Qwen2_5_VLForConditionalGeneration
+    processor = AutoProcessor.from_pretrained(
+        a.model,
+        revision=revision,
+        use_fast=False,
+        min_pixels=4 * patch**2,
+        max_pixels=a.image_tokens * patch**2,
+    )
+    model = cls.from_pretrained(
+        a.model,
+        revision=revision,
+        dtype=torch.bfloat16,
+        device_map={"": torch.cuda.current_device()},
+        attn_implementation="sdpa",
+    )
+    if (sum(p.numel() for p in model.parameters()) > 6e9) != (
+        a.backbone in ("q3-8b", "7b")
+    ):
+        raise SystemExit("Local checkpoint size does not match --backbone")
+    if model.config.model_type != ("qwen3_vl" if q3 else "qwen2_5_vl"):
+        raise SystemExit("Model family does not match --backbone")
+    return model, processor

@@ -6,12 +6,14 @@ import torch
 
 from src.matc_utils import discover_text_unit_groups, discover_vision_unit_groups
 
+from .parallel import sum_tensor
+
 LR = 1e-6
 EPS = 1e-8
 
 
-def first_step(g):
-    return -LR * g / (g.abs() + EPS)
+def first_step(g, lr=LR):
+    return -lr * g / (g.abs() + EPS)
 
 
 def reduce_channel(x, axis):
@@ -23,7 +25,7 @@ def groups(model):
     text = [g for g in discover_text_unit_groups(shapes) if g.module_kind == "mlp"]
     vision = discover_vision_unit_groups(shapes)
     if not text or not vision:
-        raise ValueError("Backbone lacks supported Qwen2.5-VL MLP structure")
+        raise ValueError("Backbone lacks supported Qwen-VL MLP structure")
     return text, vision
 
 
@@ -83,7 +85,7 @@ def update_history(policy, branches, history, fit, anchor=False):
             for g in vision
         }
         for r in rows:
-            for _ in range(2 if policy.a.profile == "main" else 1):
+            for _ in range(2 if policy.a.profile in ("main", "full") else 1):
                 policy.visual_probe(r)
                 for g in vision:
                     for s in g.tensors:
@@ -157,7 +159,7 @@ def rank(gs, scores, cost, budget):
 def calibrate(policy, gs, rows, history, budget, visual):
     """Stream B against A. Store A gradients on CPU and mean suggested step on GPU."""
     a = policy.a
-    both = visual and a.method == "matc"
+    both = visual and a.method in ("matc", "answer")
     names = ["gain", "vis"] if both else ["gain"]
     params = activate(policy.model, parameters(gs))
 
@@ -199,7 +201,7 @@ def calibrate(policy, gs, rows, history, budget, visual):
                                 first[name][k].to(v.device) * v
                             ).sum() / R
                     if name == "gain":
-                        u = first_step(v)
+                        u = first_step(v, a.lr)
                         if j < R:
                             if j == 0:
                                 step_a[k] = u / R
@@ -290,7 +292,7 @@ def calibrate(policy, gs, rows, history, budget, visual):
 class SparseAdam:
     """Only selected rows/columns have FP32 master weights, Adam moments or write access."""
 
-    def __init__(self, model, gs, mask, previous=None):
+    def __init__(self, model, gs, mask, previous=None, lr=LR):
         self.model = model
         self.entries = []
         params = activate(model, parameters([g for g in gs if g.group_id in mask]))
@@ -311,7 +313,7 @@ class SparseAdam:
                 self.entries.append((s, p, idx, master))
         self.opt = (
             torch.optim.AdamW(
-                list(masters.values()), lr=LR, eps=EPS, weight_decay=0.0, foreach=False
+                list(masters.values()), lr=lr, eps=EPS, weight_decay=0.0, foreach=False
             )
             if masters
             else None
@@ -320,7 +322,7 @@ class SparseAdam:
     @torch.no_grad()
     def step(self):
         for s, p, idx, m in self.entries:
-            m.grad = p.grad.index_select(s.axis, idx).float()
+            m.grad = sum_tensor(p.grad.index_select(s.axis, idx).float())
         self.model.zero_grad(set_to_none=True)
         if not self.opt:
             return
@@ -367,3 +369,34 @@ def decide(base, results, risks):
     top = max(report[n]["mean"] for n in passed)
     close = [n for n in passed if report[n]["mean"] >= top - 0.005]
     return min(close, key=lambda n: (risks[n], -report[n]["mean"])), report
+
+
+def propose(policy, vision, rows, history, budget, seed):
+    """Two independent raw rollout draws or one shared raw/weighted calibration."""
+    torch.manual_seed(seed)
+    options, info = calibrate(policy, vision, rows, history, budget, True)
+    if policy.a.method == "raw2":
+        torch.manual_seed(seed + 1)
+        other, second = calibrate(policy, vision, rows, history, budget, True)
+        info["second"] = second
+        if "gain" in other and other["gain"][0] != options.get("gain", (None,))[0]:
+            options["gain2"] = other["gain"]
+            info.pop("skip", None)
+            info["nominated"]["gain2"] = second["nominated"]["gain"]
+            if policy.a.diagnostics:
+                info["cost_diagnostics"]["gain2"] = second["cost_diagnostics"]["gain"]
+    return options, info
+
+
+def restore_patch(model, gs, patch):
+    """Patches store absolute selected weights. Apply every task in chronological order."""
+    if patch.get("dense", False):
+        with torch.no_grad():
+            for k, p in model.named_parameters():
+                p.copy_(patch["master"][k])
+    else:
+        mask = patch["mask"]
+        expected = {s.name for g in gs if g.group_id in mask for s in g.tensors}
+        if set(patch["master"]) != expected or set(mask) - {g.group_id for g in gs}:
+            raise ValueError("Incompatible ticket keys or backbone")
+        SparseAdam(model, gs, mask, patch["master"]).apply()

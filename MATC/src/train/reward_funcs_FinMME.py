@@ -125,11 +125,6 @@ def accuracy_reward(completions, assistant, tolerance=None, **kwargs):
                 score = 1.0
 
         rewards.append(score)
-    try:
-        print(f"+ Reward: {score}; Answer: {content_to_eval}; GT: {sol}; Tol: {tol}; Output: {completion.replace('\n', ' ')}")  # Just check a sample
-    except:
-        pass
-
     return rewards
 
 def length_reward(completions, **kwargs):

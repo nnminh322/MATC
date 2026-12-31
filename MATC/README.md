@@ -1,5 +1,134 @@
 # MATC: Modality-Aware Ticket Calibration for Continual VLM Reasoning
 
+<a id="mrcl-replay"></a>
+## MRCL · chẩn đoán checkpoint đã có
+
+Các lệnh dùng thư mục chứa `run.py`, môi trường Python 3.11/3.12 và các gói trong `requirements-v7.txt`. Cài mới theo [README gốc](../README.md). Khi nâng cấp bản cũ, cài lại requirements để có math-verify 0.8.0 và PyYAML.
+
+```bash
+git pull --ff-only origin main
+source .venv-v7/bin/activate
+python -m pip install -r requirements-v7.txt
+RUN=/data/matc/runs/mrcl-3b-matc-fast-s42
+python run.py table "$RUN"
+ls "$RUN"/ticket-*.pt
+```
+
+`table` chỉ cần config.json và results.json. Để dựng T4 cần model gốc đúng revision cùng ticket-01.pt đến ticket-04.pt. Mỗi ticket lưu giá trị tuyệt đối của các lát tham số đã chọn. Chỉ mở ticket cuối sẽ thiếu cập nhật của các task trước. `last.pt` lưu lịch sử và kết quả, không thay được chuỗi ticket. Thêm `--data-dir /path/to/data` nếu đã chuyển thư mục dữ liệu, hoặc `--model-path /path/to/original-model` nếu dùng bản offline đúng revision.
+
+### A. Tách độ dài, cú pháp và ảnh, không huấn luyện
+
+```bash
+python run.py audit "$RUN" --caps 256 1024 --modes original shuffle short
+cat "$RUN-audit/audit.md"
+```
+
+Lượt này chấm T0 đến T5 trên cùng 128 câu mỗi task của run cũ. Mặc định ghi ở thư mục bên cạnh run gốc. Có thể chạy riêng các mốc sau khi học Navigation, We-Math2, Puzzle và FinMME để phân tích pha giảm và hồi phục.
+
+```bash
+python run.py audit "$RUN" --after 2 3 4 5 --tasks MedBookVQA We-Math2 Puzzle \
+  --caps 256 1024 --modes original shuffle short --out runs/s42-recovery
+python run.py audit "$RUN" --after 0 5 --caps 2048 --modes mrcl mrcl-shuffle \
+  --out runs/s42-native
+```
+
+- `original` dùng prompt, cách giải mã và verifier của run nguồn. Xem cột Δ log ở đúng trần gốc trước khi diễn giải. Giữ `--gen-batch` như cũ nếu muốn tái lập luồng lấy mẫu. `short` yêu cầu chỉ xuất đáp án trong hộp. Đây là một thay đổi prompt có chủ đích.
+- `shuffle` hoán vị các ID ảnh khác nhau trong cùng lưới token sau tiền xử lý, giữ nguyên câu hỏi. Real − shuffle tính trên chính các câu ghép được. Cột N cho biết độ phủ. Nhóm chỉ có một ảnh khác biệt không được tính. Nếu N thấp, tăng `--limit`. Lệnh `--limit 4000` bao phủ toàn bộ test MRCL hiện tại.
+- `mrcl` và `mrcl-shuffle` dùng template MRCL và greedy. Hai cột Strict và MRCL chấm cùng câu sinh bằng hai verifier, do đó tách được tác động của bộ chấm. So sánh trực tiếp original với mrcl còn thay cả prompt, xử lý ảnh và cách sinh. Box là tỷ lệ trích được đáp án. Strict given box chỉ xét các câu trích được. Mẫu số có thể thay đổi giữa hai checkpoint.
+- `audit.json` tổng hợp, mỗi file `T*-*.json` lưu câu sinh, ảnh đã dùng, điểm, độ dài và cờ cắt. Dữ liệu này có đáp án test, chỉ dùng đánh giá. Chạy lại cùng lệnh sẽ dùng các ô đã ghi xong. Đổi cấu hình thì chọn `--out` mới. Thay đổi trần lúc đánh giá không đảo ngược tác động của trần lúc train.
+
+### B. Đo giá trị của ứng viên Vision ở nhiều thời điểm
+
+```bash
+python run.py branch "$RUN" --task Puzzle --horizons 4 8 16 32
+cat "$RUN-branch-4/branches.md"
+for t in MedBookVQA Navigation We-Math2 FinMME; do
+  python run.py branch "$RUN" --task "$t" --horizons 4 8 16 32 || break
+done
+```
+
+Mỗi lần chỉ chạy lại **một task**. Code dựng checkpoint ngay trước task, tính lại thống kê nhạy cảm từ các pool fit được phép dùng tại từng mốc trước đó và lấy đúng chỉ số ticket Text đã lưu. Trọng số cuối task đang khảo sát không được nạp vào mốc đầu. Không có dữ liệu cũ trong gradient của task mới. Cần giữ train index cũ để dựng lại lịch sử. Đây là phép đo offline. Run nhiều GPU khi dựng lại bằng một GPU có thể khác RNG.
+
+Với fast seed 42, chạy lại 10 bước Text. Tại cùng checkpoint, khóa các nhánh trước khi chấm và học tiếp đến H = 4, 8, 16, 32 và 54 (bước 64 toàn task). Các nhánh đều tiếp tục từ optimizer của chính mình, mỗi nhánh được khởi tạo từ cùng trọng số sau Text. Mỗi mốc đánh giá trên cùng test cũ và mới. Những kết quả này không được đưa vào gate hoặc cập nhật run nguồn. Thời gian phụ thuộc số nhánh và số task cũ. Đây là phép đo cần huấn luyện thêm vì run cũ không lưu trọng số ứng viên bị loại.
+
+| Nhánh | Điều được kiểm tra |
+|---|---|
+| text | Tiếp tục cùng ticket Text |
+| gain | Mở thêm Vision theo raw Gain |
+| vis | Mở thêm Vision theo token nhạy với ảnh |
+| gain2 | Thử thêm một ticket raw trên lần sinh độc lập, cùng prompt calibration |
+| answer | Chỉ bỏ thưởng phụ khỏi advantage khi chấm gradient có trọng số. Bước Adam đề xuất và loss huấn luyện vẫn giữ nguyên |
+
+`--arms text gain vis` thu hẹp số nhánh. `--limit 64` giảm số prompt test. Các thay đổi này cần `--out` mới. `proposals.json` ghi mask, nhóm không được đề cử, số liệu trước và sau Text trên cùng ảnh và quyết định gate gốc. Các ứng viên trùng nhau hoặc không có tín hiệu có thể bị bỏ qua. `branches.md` ghi Learn, Forget, chênh lệch so với Text tại cùng H và tỷ lệ trọng số Vision thực đổi sau ép BF16. `branches.json` còn có điểm từng task và độ trôi biểu diễn. Forget dương là mất điểm cũ. Task đầu không có Forget. Không chọn H bằng test rồi báo lại trên cùng tập. Chạy branch lại sẽ tính lại toàn bộ các nhánh của task đó.
+
+<a id="mrcl-full"></a>
+## MRCL · bảng đầy đủ
+
+### Một lệnh cho từng nhu cầu
+
+```bash
+# Dự toán trên CPU
+python run.py plan --benchmark mrcl --profile full --backbone q3-4b
+
+# Một hàng MATC đầy đủ trên một GPU
+METHODS=matc GPUS=1 bash scripts/mrcl_full.sh
+
+# Bảng đủ 6 hàng, chạy tiếp nếu đã có hàng MATC cùng cấu hình
+GPUS=1 SEEDS=42 bash scripts/mrcl_full.sh
+
+# Hoặc dùng 8 GPU cùng một máy cho mỗi hàng, ba seed ghép cặp
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 GPUS=8 SEEDS="42 43 44" \
+  OUT=runs/mrcl-8gpu bash scripts/mrcl_full.sh
+```
+
+Script dùng Bash, chạy từng phương pháp lần lượt. `GPUS` là số tiến trình trong một máy. Nếu chọn nhiều GPU, bỏ giới hạn `CUDA_VISIBLE_DEVICES=0` của ví dụ cài đặt hoặc chỉ rõ danh sách như trên. Batch toàn cục phải chia hết cho số GPU. Các replica dùng torchrun/NCCL, chia theo prompt để toàn bộ G câu cùng prompt ở cùng rank. Loss chia cho tổng số token hợp lệ toàn cục rồi cộng gradient. Mỗi GPU chứa một bản model. Calibration và phần lớn phép đo lịch sử vẫn lặp trên các replica. Chỉ rank 0 ghi checkpoint. Không có ZeRO-3.
+
+Mặc định `OUT=runs/mrcl-full-q3-4b`, `DATA_DIR=data`, `BACKBONE=q3-4b`, `SEEDS=42`. Có thể đổi sang `BACKBONE=q3-8b` với ngân sách bộ nhớ lớn hơn. Dùng `METHODS="matc text raw2"` để chạy ba hàng trọng tâm trước. Khi gọi lại, danh sách phải chứa cả các hàng muốn so. Dùng thư mục mới nếu đổi hyperparameter hoặc số GPU. Script có thể tiếp tục train từ progress.pt mỗi 32 bước và từ ranh giới task. Cấu hình thay đổi sẽ bị kiểm tra. Khi đã xong toàn bộ, chỉ cần lệnh bảng trên CPU.
+
+```bash
+ROOT=runs/mrcl-full-q3-4b
+cat "$ROOT/matc-s42/live.md"
+tail -f "$ROOT/matc-s42/events.jsonl"
+# Ctrl+C dừng tail, không dừng tiến trình train trong tmux
+python run.py table "$ROOT"/{matc,text,recal,raw2,answer,dense}-s42 --out "$ROOT/table.md"
+```
+
+`table-s42.md` cập nhật sau từng phương pháp. `table.md` cập nhật sau từng seed đầy đủ. Mỗi hàng có năm điểm cuối, MFT (ngay khi học), MFN (cuối chuỗi), MTA (trung bình các mốc từ lúc học từng task), Learn, Forget, FM, số task có cập nhật Vision và GPU-giờ. Kết quả nhiều seed lấy trung bình cùng tập seed. Bảng từ chối trộn các run thiếu task, khác giao thức, revision, cấu hình chấm hoặc điểm xuất phát không khớp. Phần WIN/LOSS so MATC với từng đối chứng theo dấu ΔMFN. Cột Learn/Forget yêu cầu tốt hơn ít nhất 1 điểm trên một trục và kém đi tối đa 0,5 điểm trên trục kia. Đây là tiêu chí mô tả. Một seed chưa đủ để kết luận có ý nghĩa thống kê.
+
+| Hàng | Tham số được cập nhật |
+|---|---|
+| matc | MATC V7, hai đề cử raw và weighted rồi gate |
+| text | Chỉ ticket Text |
+| recal | Hiệu chuẩn lại sau Text, một đề cử raw rồi gate |
+| raw2 | Hai lần sinh raw độc lập trên cùng prompt, cùng gate, kiểm soát số cơ hội thử |
+| answer | Raw và weighted dùng answer-only ở phía gradient chấm weighted, giữ nguyên update |
+| dense | GRPO đối chứng mở toàn bộ model, gồm ViT, merger và LLM, FP32 master và AdamW trên CPU |
+
+### Giao thức
+
+Đối chiếu [script GRPO 4B](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/scripts/GRPO-CL-4B/grpo.sh), [inference](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/src/eval/inference.py) và [bảng 2 CPO](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/assets/qwen3-vl-4b-mrcl.png). Cấu hình `full` dành cho MRCL, độc lập với fast, main và smoke.
+
+| Thành phần | Full |
+|---|---|
+| Dữ liệu | [MRCL bản sửa](https://huggingface.co/datasets/MaolinLuo/MRCL/tree/2ad8a8d75e53193bb4b3ea159344b3d2aadefcf4). Index cũ thiếu vị trí tag ảnh sẽ cần tải lại JSON nhãn nhỏ để dựng prompt gốc |
+| Backbone | Qwen/Qwen3-VL-4B-Instruct, BF16, DeepStack. Không chuyển ticket giữa Qwen2.5 và Qwen3 |
+| Lịch | 300 bước MedBookVQA, sau đó 600 mỗi task Navigation, We-Math2, Puzzle, FinMME. LR 5e-6. CPO dùng max_steps. Không cộng thêm số epoch |
+| Batch | 32 prompt × 8 câu = 256 câu/bước, tương ứng 8 GPU × 8 câu/GPU × tích lũy 4. Mặc định sinh 4 câu/lượt/GPU và backward từng câu |
+| Đầu vào và sinh | Tối đa 2.048 token trả lời. Ảnh train 128–512 token mục tiêu, eval 8–512. Nhiệt độ train 0,8. Greedy ở test, giữ nhiệt độ 0,5 cho gate |
+| Reward và test | Dùng prompts_2.yaml, accuracy_reward theo task và length_reward của MRCL, gồm điểm tiền tố cho Navigation khi train. Test dùng quy tắc lấy hộp cuối hoặc toàn văn của inference.py và ExactMatchEvaluator của repo gốc, gồm điểm thành phần FinMME. Mỗi mốc chấm đủ 589 + 544 + 3.725 + 400 + 1.000 câu |
+| MATC | Tối đa 0,5% tổng số tham số MLP đủ điều kiện mỗi nhánh. Text-first 15%, H=4, 128 ảnh calibration mỗi nhánh, tối đa 512 ảnh gate × 4 lượt, 256 ảnh lịch sử với hai phép chiếu. Giữ nguyên ngưỡng gate |
+
+Tất cả đối chứng nội bộ dùng cùng tập fit sau khi giữ riêng dữ liệu hiệu chuẩn, gate và lọc trùng ảnh. MATC vẫn dùng GRPO on-policy một bước, LR cố định, không weight decay, KL 0,01 và optimizer mới khi bắt đầu chặng thử. CPO gốc dùng trainer khác, lịch cosine, warmup, weight decay, beta 0, tái sử dụng rollout và vLLM khi chấm. Hàng dense là đối chứng nội bộ mở toàn bộ tham số, không cài thuật toán CPO. Bảng tách riêng số công bố, không gán WIN/LOSS cho so sánh với paper. Số bước giữ lại bằng nhau nhưng tổng chi phí khác nhau do các nhánh thử.
+
+Có thể điều chỉnh `--lr`, `--steps` hoặc `--epochs` (chọn một giữa steps và epochs), `--batch`, `--group`, `--cal`, `--gate`, `--draws`, `--h`, `--max-new-tokens`, `--image-tokens`. Với epochs, số bước mỗi task bằng ceil(epochs × số prompt fit / batch). Calibration phải chia hết cho hai lần batch. `--reward v7` là biến thể dùng 0,9 accuracy + 0,1 format khi train. Template full không yêu cầu thẻ think, nên không dùng biến thể này làm số chính. Các lệnh chạy lại cùng giao thức phải nhận cùng cờ. Với `--diagnostics` chỉ chọn các phương pháp ticket.
+
+### Dự toán tài nguyên trước khi đặt lịch
+
+- Một lượt MATC mặc định có 691.200 câu train và tối đa khoảng 781.228 câu gồm calibration, trial, gate, history và test. Với độ dài trung bình 512 token và 200 token/giây hiệu dụng toàn máy, thời gian ước tính là 556 giờ cho một phương pháp, một seed. Đây là ví dụ tính toán. Dùng thông lượng thực đo, không lấy tốc độ model 3B làm tốc độ 4B. Không nhân tốc độ một GPU với tám mà chưa đo.
+- Khuyến nghị GPU 96 GiB cho lần đầu 4B. Mức VRAM thực phụ thuộc độ dài và backend. Khi thiếu VRAM, giảm `--gen-batch 2 --micro-batch 1`, giữ batch toàn cục. Chọn cùng kích thước cho các hàng đối chiếu. Qwen3 8B cần đo bộ nhớ riêng.
+- Với 4B, dự trù 96–128 GiB RAM hệ thống cho mỗi tiến trình dense vì có khoảng 4,44 tỷ tham số cùng master, gradient và hai moment FP32. Mỗi tiến trình torchrun có bản riêng. Hàng này cần khoảng 200–250 GiB SSD trống mỗi seed tính cả checkpoint tạm. Các hàng sparse lưu cả Fisher theo tọa độ trong last.pt, nên dành thêm khoảng 100 GiB mỗi seed cho cả năm hàng sparse và dự trù riêng cache model, dữ liệu. Nếu thiếu RAM hoặc SSD, chạy sparse trước.
+- Dùng `python run.py plan --benchmark mrcl --profile full --tokens-per-sec 200 --mean-tokens 512` để thay hai giả định trên. Cần GPU CUDA có BF16 cho train, audit và branch. Các test CPU trong repo không xác nhận tốc độ, VRAM hay tính ổn định trên NCCL.
+
 ## MATC V7 trên một GPU 96 GB
 
 **Lần đầu chạy từ GitHub** · Xem [hướng dẫn A–Z](../README.md) để clone, cài đặt, kiểm tra GPU, chạy ba phương pháp và in bảng kết quả. Phần dưới mô tả chi tiết cấu hình và dữ liệu.

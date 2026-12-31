@@ -54,7 +54,7 @@ def make_tiny_qwen3_vl(seed: int = 0) -> Qwen3VLForConditionalGeneration:
             vocab_size=128,
             max_position_embeddings=256,
             head_dim=12,
-            rope_scaling=dict(type="default", mrope_section=[2, 2, 2]),
+            rope_scaling=dict(rope_type="default", mrope_section=[2, 2, 2]),
         ),
     )
     model = Qwen3VLForConditionalGeneration(cfg)

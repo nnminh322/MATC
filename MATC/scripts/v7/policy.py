@@ -11,7 +11,6 @@ from torch.nn.utils.rnn import pad_sequence
 from src.matc_visual import (
     SpatialMeanVisualHook,
     compute_visual_token_weights,
-    normalize_visual_features,
 )
 
 from .diagnostics import concentration, contrast
@@ -112,6 +111,10 @@ class Policy:
         self.processor.tokenizer.padding_side = "left"
         self.a = a
         self.visual = model.model.visual
+        self.patch = 32 if a.backbone.startswith("q3") else 28
+        self.mode = "train" if a.profile == "full" else "v7"
+        self.capture = None
+        self.answer_adv = None
         self.ref = None
         self.tokens = self.completions = 0
         self.truncated = 0
@@ -126,23 +129,45 @@ class Policy:
 
         self.encode_one = lru_cache(maxsize=32)(self._encode_one)
 
-    def _encode_one(self, path, question):
+    def _encode_one(self, path, question, task=None, mode="v7"):
+        full = mode in ("train", "eval")
+        instruction = (
+            INSTRUCTION
+            if mode != "short"
+            else r" Give only the final answer in \boxed{...}."
+        )
         # Reuse CPU patch tensors across all G rollouts, teacher forcing and visual probes.
         messages = [
             {
                 "role": "user",
                 "content": [
                     {"type": "image"},
-                    {"type": "text", "text": question + INSTRUCTION},
+                    {"type": "text", "text": question + instruction},
                 ],
             }
         ]
+        if full:
+            from .mrcl import content
+
+            messages[0]["content"] = content(task, question, mode == "train")
+            with Image.open(path) as im:
+                image = im.convert("RGB")
+        else:
+            image = load_image(path, self.a.image_tokens)
         text = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
         inputs = self.processor(
             text=[text],
-            images=[load_image(path, self.a.image_tokens)],
+            images=[image],
+            **(
+                {
+                    "min_pixels": (128 if mode == "train" else 8) * self.patch**2,
+                    "max_pixels": self.a.image_tokens * self.patch**2,
+                }
+                if full
+                else {}
+            ),
             return_tensors="pt",
         )
         if inputs.input_ids.shape[1] > 4096:
@@ -151,8 +176,12 @@ class Policy:
             )
         return inputs
 
+    def encoded(self, r):
+        question = r["raw"] if self.mode in ("train", "eval") else r["q"]
+        return self.encode_one(r["image"], question, r["task"], self.mode)
+
     def encode(self, rows):
-        records = [self.encode_one(r["image"], r["q"]) for r in rows]
+        records = [self.encoded(r) for r in rows]
         # Each source contains a single image. Preserve image order and left-pad text.
         result = {
             key: pad_sequence(
@@ -169,6 +198,15 @@ class Policy:
 
     @torch.no_grad()
     def sample(self, rows, temp):
+        old = self.mode
+        if self.a.profile == "full" and temp in (0, 0.5) and self.mode != "short":
+            self.mode = "eval"
+        try:
+            return self._sample(rows, temp)
+        finally:
+            self.mode = old
+
+    def _sample(self, rows, temp):
         self.model.eval()
         answers = []
         metrics = []
@@ -179,10 +217,12 @@ class Policy:
             ids = self.model.generate(
                 **inputs,
                 max_new_tokens=self.a.max_new_tokens,
-                do_sample=True,
-                temperature=temp,
-                top_p=1.0,
-                top_k=0,
+                do_sample=bool(temp),
+                **(
+                    {"temperature": temp, "top_p": 1.0, "top_k": 0}
+                    if temp
+                    else {"temperature": None, "top_p": None, "top_k": None}
+                ),
                 repetition_penalty=1.0,
                 use_cache=True,
                 pad_token_id=self.pad,
@@ -205,7 +245,25 @@ class Policy:
             decoded = self.processor.batch_decode(
                 out, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )
-            metrics.extend(score(t, r) for t, r in zip(decoded, group))
+            base = [score(t, r) for t, r in zip(decoded, group)]
+            if self.mode == "eval":
+                from .mrcl import evaluate
+
+                base = [
+                    (v, fmt, ex)
+                    for v, (_, fmt, ex) in zip(evaluate(decoded, group), base)
+                ]
+            elif self.mode == "train" and self.a.reward == "mrcl":
+                from .mrcl import train_rewards
+
+                acc, penalty = train_rewards(decoded, group)
+                base = [(v, b, z[2]) for v, b, z in zip(acc, penalty, base)]
+            metrics.extend(base)
+            if self.capture is not None:
+                self.capture.extend(
+                    {"text": t, "tokens": int(n), "truncated": not eos}
+                    for t, n, eos in zip(decoded, lengths, stop.any(1).tolist())
+                )
         return answers, torch.tensor(metrics, dtype=torch.float32, device=self.device)
 
     def logp(self, model, inputs, y, mask):
@@ -232,9 +290,12 @@ class Policy:
     def rollout(self, prompts, vis=False):
         g = self.a.group
         rows = [r for r in prompts for _ in range(g)]
-        answers, scores = self.sample(rows, 1.0)
+        answers, scores = self.sample(rows, 0.8 if self.a.profile == "full" else 1.0)
         acc, fmt, _ = scores.view(-1, g, 3).unbind(-1)
-        rewards = 0.9 * acc + 0.1 * fmt
+        rewards = acc + fmt if self.a.reward == "mrcl" else 0.9 * acc + 0.1 * fmt
+        self.answer_adv = (
+            advantage(acc).flatten() if vis and self.a.method == "answer" else None
+        )
         adv = advantage(rewards).flatten()
         changed = acc.amax(1) != acc.amin(1)
         stats = {
@@ -270,6 +331,8 @@ class Policy:
 
     def backward(self, batch, weighted=False):
         rows, answers, adv, total, weights = batch
+        if weighted and self.answer_adv is not None:
+            adv = self.answer_adv
         self.model.train()
         self.model.zero_grad(set_to_none=True)
         for idx, inp, y, mask in self.chunks(rows, answers):
@@ -295,6 +358,10 @@ class Policy:
             inputs["pixel_values"].to(self.visual.dtype),
             grid_thw=inputs["image_grid_thw"],
         )
-        normalized = normalize_visual_features(z, [], [len(z)])[0]
-        signs = torch.empty_like(normalized).bernoulli_().mul_(2).sub_(1)
-        (normalized * signs).sum().backward()
+        from .diagnostics import visual_outputs
+
+        total = 0
+        for normalized in visual_outputs(z):
+            signs = torch.empty_like(normalized).bernoulli_().mul_(2).sub_(1)
+            total = total + (normalized * signs).sum()
+        total.backward()
