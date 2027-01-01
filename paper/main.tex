@@ -1,5 +1,5 @@
 \documentclass{article}
-\usepackage{microtype,graphicx,booktabs,array,hyperref}
+\usepackage{capt-of,microtype,graphicx,booktabs,array,hyperref}
 \newcommand{\theHalgorithm}{\arabic{algorithm}}
 \usepackage{icml2027}
 \usepackage[T1]{fontenc}
@@ -37,13 +37,11 @@ Reinforcement learning with verifiable rewards (RLVR) allows a vision-language m
 
 A natural starting point is to freeze the pretrained vision encoder and train the language decoder. The decoder can learn which visual features to attend to, how to combine them with the question, and how to reason over the evidence it extracts. All of these changes leave the visual representation available to earlier tasks intact. This strategy has a limit. The decoder can recover only distinctions that survive the mapping from images to visual tokens. If that mapping discards information required by the new task, further decoder training alone cannot recover it. Adapting the encoder then becomes necessary, precisely when the learner has lost access to the earlier data needed to assess the consequences of changing it.
 
-\paragraph{Modality mismatch.}
-The vision transformer (ViT) encodes dense spatial and semantic information independently of the question. Every question about the same image draws on that shared representation. The decoder, in turn, conditions each prediction on the question and the response prefix. It can change how it uses a feature in a particular context while preserving the feature itself. Changing the encoder can alter that feature for every context in which it is used.
+The difficulty stems from a modality mismatch between the scope of a visual update and the supervision available to guide it. The vision transformer (ViT) encodes dense spatial and semantic information independently of the question. Every question about the same image draws on that shared representation. The decoder, in turn, conditions each prediction on the question and the response prefix. It can change how it uses a feature in a particular context while preserving the feature itself. Changing the encoder can alter that feature for every context in which it is used.
 
 The supervision for an encoder update is much narrower. A question constrains only those aspects of the representation that affect the reward for its answer. A visual update can improve that reward while moving the representation in other directions that the current question leaves unconstrained. Earlier tasks may be sensitive to precisely those directions. The decoder can also forget how to use a preserved feature. The additional risk of opening the encoder is that it changes the evidence available even to a decoder that retains its earlier reasoning skills. This gives us a reason to be particularly selective about which visual parameters to update.
 
-\paragraph{Blind spots in rollout calibration.}
-A direct way to restrict adaptation is to select a sparse set of trainable parameters, or \emph{ticket} \citep{frankle2019lottery,zhang2024gps}. In RLVR, one can sample responses at task entry and rank parameters by the resulting policy gradients. The difficulty is that the branch that calls for especially selective updates receives its supervision through the other branch. The verifier scores a completed text response. To reach the ViT, the gradient of the policy loss passes through the decoder and the visual projections. Along this path, the decoder can attenuate some directions much more than others. A large response to changes in the decoder can therefore coexist with a weak gradient for the visual features on which the answer depends.
+A direct way to restrict adaptation is to select a sparse set of trainable parameters, or \emph{ticket} \citep{frankle2019lottery,zhang2024gps}. In RLVR, one can sample responses at task entry and rank parameters by the resulting policy gradients. This use of rollouts for calibration introduces a blind spot. The branch that requires especially selective updates receives its supervision through the decoder. The verifier scores a completed text response. To reach the ViT, the gradient of the policy loss passes through the decoder and the visual projections. Along this path, the decoder can attenuate some directions much more than others. A large response to changes in the decoder can therefore coexist with a weak gradient for the visual features on which the answer depends.
 
 Two further effects complicate selection. First, the reward covers an entire reasoning trajectory, while direct dependence on visual detail may concentrate in a few predictions \citep{huang2026spotlight}. Once the response prefix contains the relevant evidence, many further predictions can rely largely on text. Their gradient contributions can still vary across rollouts. When this variation outweighs the signal they add, the resulting encoder gradient becomes a poor guide to which channels will improve on fresh images. Under adaptive normalization \citep{kingma2015adam}, even a gradient with little agreement across batches can induce substantial parameter movement. The visual representation can therefore drift while the expected learning gain remains small.
 
@@ -99,25 +97,31 @@ Let $Z_v(I)$ denote the visual tokens delivered to the decoder for image $I$, in
 \end{equation}
 For a fixed displacement, changing the question can expose a component of the feature change that the current reward misses. Changing the decoder can have the same effect even when the image and question stay fixed. The former motivates estimating the cost of a visual update from past tasks. The latter motivates delaying the estimate of its benefit until the decoder has begun to adapt. \Cref{app:analysis} derives both effects and relates gradient variability to adaptive updates.
 
+\twocolumn[{
 \section{Modality-Aware Ticket Calibration}
 \label{sec:method}
+\input{assets/matc/figure}
+\vspace{8pt}
+}]
 
-MATC keeps the entire language decoder trainable throughout each task, including the input embeddings and output head. We call training this decoder with a frozen vision encoder \emph{Full Text}. Starting from Full Text, we estimate which visual channels could help the current task, select tickets under a budget, and decide whether to train one alongside the decoder. All training steps use GSPO (\cref{app:objective}).
+MATC keeps the entire language decoder trainable throughout each task, including the input embeddings and output head. We call training this decoder with a frozen vision encoder \emph{Full Text}. \Cref{fig:matc-overview} follows a response from generation to the decision to update vision. We first sample and verify responses, then measure each token's dependence on visual detail. Backpropagation expresses these measurements in the coordinates of the vision encoder. We use the resulting gradients to rank channels under a fixed budget and test whether training the selected channels improves on Full Text. All training steps use GSPO (\cref{app:objective}).
 
-\subsection{Identifying visual channels from rollouts}
+\subsection{Sampling and verifying rollouts}
 \label{sec:blind}
 \label{sec:score}
 
 We seek channels whose updates improve predictions that depend on visual detail. The decoder determines which details receive credit, and its use of the image can change substantially early in training (\cref{app:analysis}). We therefore begin with Full Text for $\lceil 0.15N_t\rceil$ of the $N_t$ training steps. We calibrate vision once at this checkpoint.
 
-\paragraph{Sampling responses.}
-For each reserved calibration image $I$ and question $x$, we sample $G=8$ responses from the adapted policy. The verifier and training reward rule assign a score $r_s$ to response $s$. We compute its advantage relative to the other responses to the same prompt,
+In step 1 of \cref{fig:matc-overview}, we obtain a group of verified rollouts for each calibration prompt. For each reserved calibration image $I$ and question $x$, we sample $G=8$ responses from the adapted policy. The verifier and training reward rule assign a score $r_s$ to response $s$. We compute its advantage relative to the other responses to the same prompt,
 \begin{equation}
  A_s=\frac{r_s-\bar r}{\operatorname{sd}(r)+10^{-4}}.
+ \label{eq:advantage}
 \end{equation}
-The advantage gives the direction of reinforcement for the entire response. To localize its visual component we need to determine where the model still relies on the image given the text already generated.
+Here $\bar r$ and $\operatorname{sd}(r)$ are the mean and sample standard deviation within the group. The advantage gives the direction of reinforcement for the entire response. To localize its visual component we need to determine where the model still relies on the image given the text already generated.
 
-\paragraph{Measuring visual dependence at each position.}
+\subsection{Identifying image-sensitive tokens}
+
+Step 2 locates visual dependence within each response. The same $A_s$ in \cref{eq:advantage} applies to every position in response $s$. We measure how strongly each prediction depends on spatial detail by changing the visual input while holding its textual context fixed.
 Let $Z=Z_v(I)$ collect the visual tokens supplied to the decoder. For token $y_{sk}$ at position $k$ in response $s$, write $p_{sk}(Z)=\pi_\theta(y_{sk}\mid x,y_{s,<k},Z)$, where $\theta=(v,\ell)$. We replace the visual tokens at each interface by their spatial mean $\bar Z$, preserving their count and positions. We score the same response in an additional forward pass and compute
 \begin{equation}
  \delta_{sk}=\left|\log p_{sk}(Z)-\log p_{sk}(\bar Z)\right|.
@@ -125,7 +129,9 @@ Let $Z=Z_v(I)$ collect the visual tokens supplied to the decoder. For token $y_{
 \end{equation}
 Fixing the prefix prevents a change in an earlier prediction from propagating through the sampled text. The resulting sensitivity measures dependence on the spatial variation removed by the intervention. Averaging can preserve some cues and introduce unfamiliar inputs, so we retain a uniform score alongside the sensitivity-weighted score.
 
-For $N=\sum_s T_s$ valid tokens in the group, with $T_s$ the length of response $s$, set $d_{sk}=\min(\delta_{sk},5)$. We use soft weights
+The bars in \cref{fig:matc-overview} represent $\delta_{sk}$ for a single response. Their heights determine how strongly each position contributes to visual calibration. We clip large sensitivities before normalizing over the entire group so that responses can differ in their total visual weight.
+
+Let $T_s$ be the length of response $s$ and $N=\sum_s T_s$ the group token count. With $d_{sk}=\min(\delta_{sk},5)$, the two weighting rules are
 \begin{equation}
  w_{sk}^{\Raw}=1,\qquad
  w_{sk}^{\Vis}=\frac{N d_{sk}}{10^{-8}+\sum_{s',k'}d_{s'k'}} .
@@ -133,18 +139,31 @@ For $N=\sum_s T_s$ valid tokens in the group, with $T_s$ the length of response 
 \end{equation}
 Each response has its own pattern of sensitive positions. To combine their evidence we express their effects in the shared coordinates of the vision encoder.
 
-\paragraph{Tracing token gradients to a channel.}
+\subsection{Backpropagating to the vision encoder}
+
+In step 3, the red path in \cref{fig:matc-overview} combines the response advantage in \cref{eq:advantage} with the position weights in \cref{eq:softweights}. At the sampling checkpoint, the GSPO likelihood ratio equals one. Holding the sampled prefix, advantage and weights fixed, the contribution of position $k$ to the calibration loss gradient with respect to $v$ is
+\begin{equation}
+ g_{sk}^q=-\frac{A_s}{G T_s}\,w_{sk}^q\,\nabla_v\log p_{sk}(Z),
+ \label{eq:tokencredit}
+\end{equation}
+where $q\in\{\Raw,\Vis\}$ (\cref{app:objective}). The verifier supplies the reward used to compute $A_s$. Differentiation follows the log probability of the sampled token through the decoder and frozen projections to the encoder.
+
+\paragraph{The unit of selection.}
 A hidden unit in a ViT feed-forward block reads a feature through one input row and writes its activation back through the corresponding output column \citep{geva2021transformer}. We group these parameters with the input bias into a channel
 \begin{equation}
  v_i=\big(W_{\rm in}[i,:],\,b_{{\rm in},i},\,W_{\rm out}[:,i]\big).
 \end{equation}
-The same channel acts at multiple spatial positions. Backpropagation through the decoder and frozen projections maps the contribution of every response token to these same parameters. At the sampling checkpoint, the GSPO likelihood ratio equals one. With advantages and weights fixed, the calibration gradient for one prompt is
+The same channel acts at multiple spatial positions. Restricting each contribution in \cref{eq:tokencredit} to $v_i$ and summing over all positions and responses gives the channel gradient for one prompt,
 \begin{equation}
  g_i^q=-\frac1G\sum_{s=1}^G\frac{A_s}{T_s}
  \sum_{k=1}^{T_s}w_{sk}^q\nabla_{v_i}\log p_{sk}(Z),
  \label{eq:channel}
 \end{equation}
-where $q\in\{\Raw,\Vis\}$ (\cref{app:objective}). Both gradients use the original image. Contributions at different positions can reinforce or cancel one another according to their direction in $v_i$. This aggregation requires no alignment of tokens across responses.
+where both gradients use the original image. Contributions at different positions can reinforce or cancel one another according to their direction in $v_i$. This aggregation requires no alignment of tokens across responses.
+
+\subsection{Ranking ViT channels and testing visual tickets}
+
+In step 4, we seek channels whose proposed updates help on fresh images at low cost to earlier tasks. We estimate gain and cost for each channel, then evaluate the selected channels together because the decoder will continue to adapt during training.
 
 \paragraph{Agreement across images.}
 A large gradient on the images used to compute a step can reflect sampling noise. We split the calibration images into halves $A$ and $B$, propose a step on one half and evaluate its direction on the other. Let $\bar u_{i,A}$ be the mean proposed displacement of channel $i$ across minibatches in $A$. Each proposal uses the ordinary gradient and the first-step normalization of Adam \citep{kingma2015adam}. Let $\bar g^q_{i,B}$ be the mean calibration loss gradient in $B$ for $q\in\{\Raw,\Vis\}$. For a channel with $c_i$ parameters the score is
@@ -167,7 +186,7 @@ For a prompt with appreciable sensitivity, $\bar w$ is nearly one. A channel rec
 
 A response can also receive more total weight simply because it depends more heavily on the image. Permuting weights within each response removes their alignment with particular tokens while preserving the total weight of every response. \Cref{app:gain} gives the exact within-response decomposition.
 
-\subsection{Selecting a ticket under the risk of forgetting}
+\paragraph{Selecting a ticket under the risk of forgetting.}
 
 The gain score measures how much a channel may help the current task. We also need to estimate what changing it could cost earlier tasks. Because the encoder supplies the same representation to every question about an image, a displacement invisible to the current question can still affect earlier answers (\cref{eq:interface}). The current rollouts alone cannot identify those directions.
 
@@ -184,17 +203,18 @@ A sensitive channel poses little first-order risk to the representation if its p
 For each scoring rule we normalize gain and cost separately by their positive medians. Denoting the normalized values by tildes, we rank eligible channels by
 \begin{equation}
  H_i^q=\widetilde S_i^q-\widetilde C_i,\qquad S_i^q>0 .
+ \label{eq:rank}
 \end{equation}
-A vanishing cost contributes zero. We take the highest-ranked eligible channels up to each layer's quota under a common parameter budget. The resulting sets form at most two distinct nonempty tickets, one per scoring rule. The cost estimates exposure to change.
+A vanishing cost contributes zero. We take the highest-ranked eligible channels up to each layer's quota under a common parameter budget. The resulting sets form at most two distinct nonempty tickets, one per scoring rule. The cost estimates exposure to change. A fixed budget bounds the number of parameters that can move, while the ranking determines which channels occupy that budget. When both rankings select the same channels, we evaluate the resulting ticket once.
 
-\subsection{Testing the added value of a visual update}
+\paragraph{Testing the added value of a visual update.}
 \label{sec:schedule}
 
-Our final decision is whether to update vision at all. A positive score estimates a local decrease in a calibration loss. Its value for learning depends on how much the decoder would improve on its own over the same steps.
+Our final decision is whether to update vision at all. The gain term in \cref{eq:rank} estimates a local decrease in a calibration loss. Its value for learning depends on how much the decoder would improve on its own over the same steps.
 
 \paragraph{Paired continuations.} From the same adapted model and decoder optimizer state, we train Full Text and Full Text with each distinct nonempty ticket for four steps. All continuations share the responses sampled at the branch point and consume the same four disjoint minibatches under ordinary GSPO. Their gradients and optimizer states can diverge after the first step.
 
-\paragraph{Admission on fresh images.} On a reserved panel of current-task images we then generate new answers from each continuation. For image $b$, let $d_b$ be the ticket's mean verifier score minus that of Full Text over paired draws. Ties contribute no evidence. To accumulate evidence for a consistent gain across images we use
+\paragraph{Admission on fresh images.} On a reserved panel of current-task images we then generate new answers from each continuation. For image $b$, let $d_b$ be the ticket's mean verifier score minus that of Full Text over paired draws. We average these differences within each image before aggregating across images. This keeps repeated generations for a single image together. Ties contribute no evidence. To accumulate evidence for a consistent gain across images we use
 \begin{equation}
  E=\tfrac14\sum_{\beta\in\{1/4,1/2,3/4,1\}}
                       \prod_{b=1}^{n}(1+\beta d_b).
