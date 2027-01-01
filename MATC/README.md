@@ -11,17 +11,24 @@ Chạy khi cả hai GPU đã được cấp cho job. Script dùng môi trường
 cd /root/vlegalbenchV2/draft/matc-v7/MATC && git pull --ff-only origin main && CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_v8a.sh bench
 ```
 
+Script kiểm tra hai GPU qua `nvidia-smi` trước khi tạo job. Nếu có tiến trình compute hoặc một card đang dùng hơn 1 GiB, script dừng ngay. Sau khi khởi tạo CUDA, trainer kiểm tra lần nữa với ngưỡng 3 GiB để tính cả CUDA context. Script không can thiệp vào job khác và không giữ chỗ GPU.
+
 Lệnh chỉ benchmark **Navigation** vì task này từng làm máy hết RAM. Có thể đặt `TASK=MedBookVQA` để đo riêng task đầu. Mỗi lần chạy tạo thư mục mới `/data/matc/runs/v8a-bench-*/`. Benchmark không đọc checkpoint V7, không dùng tập test và không khởi chạy main.
 
 - Script chạy bốn bước Text trên model tạm, calibration 64 ảnh, ba nhánh thử mỗi nhánh bốn bước, gate 32 ảnh × 4 lượt, bốn bước sau gate và cập nhật history trên tám ảnh. Tổng cộng 20 bước optimizer thực, trong đó 12 bước nằm trên quỹ đạo được chọn. Nếu thiếu đề xuất, benchmark thêm mask đo tải và ghi tên vào `synthetic_trials`. Main không thêm mask.
 - Đọc `report.json` khi `complete=true`. `fit_step_s` gồm rollout, tính log-prob cũ và cập nhật sau gate. `timings_s` tách thời gian calibration, từng nhánh, gate và I/O. `memory` có số liệu từng GPU, RAM khả dụng thấp nhất và mức swap cao nhất toàn máy khi đọc được NVML và /proc. Xem thêm `benchmark.log`, `events.jsonl` và `gpu-rank*.jsonl` nếu tiến trình dừng sớm.
+- Để so với lần đo trước, đọc `fit_rollout_step_s` (cũ 58,68 giây), `fit_step_s` (114,52 giây) và `io_exposed_s` (703,84 giây). Chỉ số I/O gồm chuẩn bị, chờ ghi và khôi phục khi trainer phải dừng. Xem cả thời gian toàn lượt vì ghi nền có thể cạnh tranh tài nguyên với rollout. Lần đo cũ có một GPU chỉ trống 52 GiB, nên chênh lệch giữa hai lần cũng có thể đến từ tải ngoài.
+- Trong từng phần tử `memory`, `rollouts.fit` ghi thời gian vLLM, số lượt gửi, số token và số lần vLLM phải tạm dừng xử lý yêu cầu nếu đọc được bộ đếm `preemptions`. `writes` ghi thời gian ghi thực tế cùng số byte lưu trên GPU và ổ đĩa. Thời gian ghi đã chồng lấp với tính toán nên không cộng lại vào tổng.
+- `fit_only_steps_24h_at_task_rate` và `fit_only_hours_at_task_rate` ngoại suy riêng pha fit theo task đang đo. Chúng chưa tính gate, evaluation, checkpoint hoặc khác biệt giữa các task. Muốn chạy hết 2.700 bước trong 24 giờ, tổng thời gian chia cho 2.700 phải dưới 32 giây mỗi bước.
 - Đối chiếu HF/vLLM trước và sau lượt chạy. Trong `events.jsonl`, `text_norms` và `vision_norms` đo gradient trước clipping. Mức Vision bằng 0 là dự kiến ở nhánh Text. Kết quả gate thu nhỏ chỉ phục vụ đo tải. Một task không đủ để suy ra độ chính xác hay thời gian toàn bộ MRCL.
 
 ### Bộ nhớ và dung lượng tạm
 
-Mỗi GPU giữ một policy BF16, một worker vLLM và một nửa master weights cùng hai moment FP32 của Text. Mặc định KV 8 GiB, 48 chuỗi đồng thời, micro-batch tối đa 4 và ngân sách 4.096 vị trí có padding. Có thể điều chỉnh bằng `KV_GIB`, `GEN_BATCH`, `MICRO_BATCH`, `MICRO_TOKENS`. Trần sinh vẫn là 2.048 token. Không tạo LLM tham chiếu hoặc Fisher Text.
+Mỗi GPU giữ một policy BF16, một worker vLLM và một nửa master weights cùng hai moment FP32 của Text. Mặc định KV 14 GiB, tối đa 96 chuỗi đồng thời, micro-batch tối đa 4 và ngân sách 4.096 vị trí có padding. Có thể điều chỉnh bằng `KV_GIB`, `GEN_BATCH`, `MICRO_BATCH`, `MICRO_TOKENS`. Trần sinh vẫn là 2.048 token. Không tạo LLM tham chiếu hoặc Fisher Text.
 
-Các nhánh chạy lần lượt. Để khôi phục chính xác, script ghi tạm master và hai moment lúc kết thúc warm-up, cùng hai moment của nhánh tốt nhất lên ổ cục bộ. Master của nhánh tốt nhất ở trên GPU. Script kiểm tra dung lượng trống theo số tham số Text thực tế, khoảng **77 GiB** cho 4B gồm 2 GiB dự phòng. Nên có ít nhất **90 GiB trống** khi đã tải đủ model và dữ liệu để main còn chỗ cho checkpoint. Các rank đọc lại từng tensor qua mmap. Thư mục `trials-r*` tự dọn khi thoát bình thường. Nếu máy bị SIGKILL, kiểm tra dung lượng và các thư mục tạm của job đã dừng trước khi chạy tiếp.
+Một block fit đầy đủ gồm 64 prompt mỗi GPU gửi trong một lượt vLLM. Với gate, test và history, mỗi lượt nhận tối đa 128 prompt qua hai buffer tuần tự. Mỗi yêu cầu vẫn có seed riêng và giữ nguyên thứ tự các câu trả lời trong nhóm. Thay đổi cách lập lịch GPU có thể làm thay đổi token được lấy mẫu. Các bài chạy đã dùng cấu hình cũ cần đặt lại `KV_GIB=8 GEN_BATCH=48` nếu muốn khớp hai tham số này khi resume.
+
+Các nhánh chạy lần lượt. Mỗi GPU có thể giữ thêm tối đa 4 GiB trạng thái AdamW của warm-up tùy bộ nhớ khả dụng. Các tensor còn lại được ghi trên ổ cục bộ trong khi sinh block thử và tính log-prob cũ. Khi chấm nhánh Text, script giữ master của nhánh trên GPU và ghi hai moment xuống đĩa. Việc ghi phải hoàn tất trước khi sửa hoặc khôi phục optimizer. Bản sao giữ nguyên độ chính xác FP32 và được giải phóng sau lần khôi phục cuối. Script kiểm tra dung lượng trống theo số tham số Text thực tế, khoảng **77 GiB** cho 4B gồm 2 GiB dự phòng. Nên có ít nhất **90 GiB trống** khi đã tải đủ model và dữ liệu để main còn chỗ cho checkpoint. Các rank đọc lại từng tensor qua mmap. Thư mục `trials-r*` tự dọn khi thoát bình thường. Nếu máy bị SIGKILL, kiểm tra dung lượng và các thư mục tạm của job đã dừng trước khi chạy tiếp.
 
 ### Cấu hình main và phạm vi đối chiếu với CPO
 

@@ -40,7 +40,8 @@ def test_settings():
             "Navigation",
         ]
     )
-    assert (a.group, a.batch, a.lr, a.micro_tokens, a.kv_gib) == (8, 32, 5e-6, 4096, 8)
+    assert (a.group, a.batch, a.lr, a.micro_tokens, a.kv_gib) == (8, 32, 5e-6, 4096, 14)
+    assert a.gen_batch == 96
     assert [schedule(a, 100, t) for t in ("MedBookVQA", "Navigation")] == [300, 600]
     assert lr_at(0, 300, 5e-6) == 0
     assert lr_at(30, 300, 5e-6) == pytest.approx(5e-6)
@@ -226,3 +227,120 @@ def test_gspo_matches_explicit_sequence_clip(tmp_path):
         (loss.sum() / len(rows)).backward()
     assert grad.abs().sum() > 0
     torch.testing.assert_close(grad, p.model.lm_head.weight.grad, rtol=2e-5, atol=2e-6)
+
+
+def test_idle_gpu_guard():
+    from scripts.v7.v8_preflight import inspect_cards
+
+    def cards(used=0, pids=""):
+        def query(index, field):
+            if "compute" in field:
+                return pids if index == "1" else ""
+            return f"{index},GPU-{index},{used if index == '1' else 0},97280"
+
+        return query
+
+    inspect_cards("0,1", cards())
+    for ids, query in [
+        ("0,0", cards()),
+        ("0", cards()),
+        ("0,1", cards(43000)),
+        ("0,1", cards(pids="1234")),
+    ]:
+        with pytest.raises(SystemExit):
+            inspect_cards(ids, query)
+
+
+@pytest.mark.parametrize("cache_bytes", [1024, 2**30])
+def test_warm_cache_restores_exact_optimizer(tmp_path, cache_bytes):
+    p = policy(tmp_path)
+    opt = JointAdam(p.model, groups(p.model)[1])
+
+    def update():
+        for x, _ in opt.text:
+            x.grad = torch.full_like(x, 0.5)
+        opt.step(0.01)
+
+    update()
+    state = opt.snapshot(tmp_path / "warm.pt", cache_bytes=cache_bytes)
+    assert 0 < state["cached_bytes"] <= cache_bytes
+    assert bool(torch.load(state["path"], weights_only=True)) == (cache_bytes == 1024)
+    expected = [x.clone() for x in opt.tensors(True)]
+    update()
+    for _ in range(2):
+        opt.restore(state)
+        assert all(
+            torch.equal(a, b) for a, b in zip(opt.tensors(True), expected, strict=True)
+        )
+        update()
+
+
+def test_read_only_inference_overlaps_save_and_waits(tmp_path, monkeypatch):
+    from threading import Event
+
+    p = policy(tmp_path)
+    run = V8Run(p.a, p, schedule)
+    run.name = "Puzzle"
+    run.io = []
+    run.timings = {}
+    opt = JointAdam(p.model, run.branches[1])
+    for x, _ in opt.text:
+        x.grad = torch.ones_like(x)
+    opt.step(0.01)
+    started, allow, done = Event(), Event(), Event()
+    save = opt.write_snapshot
+
+    def writer(*args):
+        started.set()
+        assert allow.wait(5)
+        save(*args)
+        done.set()
+
+    def inference():
+        assert started.wait(5)
+        assert not done.is_set()
+        allow.set()
+        return 42
+
+    monkeypatch.setattr(opt, "write_snapshot", writer)
+    state, result = run.save_during(opt, tmp_path / "warm.pt", inference)
+    assert result == 42 and done.is_set() and state["disk_bytes"] > 0
+
+    def failure(*args):
+        raise OSError("full disk")
+
+    monkeypatch.setattr(opt, "write_snapshot", failure)
+    with pytest.raises(OSError, match="full disk"):
+        run.save_during(opt, tmp_path / "warm.pt", lambda: None)
+
+
+def test_v8a_queues_groups_with_original_seeds(tmp_path, monkeypatch):
+    from scripts.v7 import engine
+
+    p = policy(tmp_path)
+    p.batch_rng = True
+    p.a.max_new_tokens = 8
+    rows = [{"id": i, "task": "Puzzle", "a": "A"} for i in range(4)]
+    rows = [r for r in rows for _ in range(8)]
+    b = engine.Rollouts.__new__(engine.Rollouts)
+    b.block_size = 2
+    b.buffer = torch.empty((8, 144))
+    b.pointers = {k: v.data_ptr() for k, v in p.model.named_parameters()}
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    calls = []
+
+    def call(data):
+        records, *_, refresh, batched, more = data
+        assert refresh and not batched
+        calls.extend((n, seed) for _, _, n, seed in records)
+        return ([], {}) if more else ([[2]] * 32, {"vllm_s": 3.0, "preemptions": 2})
+
+    b.call = call
+    torch.manual_seed(4)
+    seed = int(torch.randint(2**60, (), dtype=torch.int64))
+    torch.manual_seed(4)
+    assert len(b.generate(p, rows, 0.8)) == 32
+    assert calls == [(8, seed + i * 8) for i in range(4)]
+    assert p.rollout_profile["submissions"] == 1
+    assert p.rollout_profile["preemptions"] == 2
+    assert not p.rollout_profile["batched_rng"]

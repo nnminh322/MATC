@@ -85,6 +85,10 @@ class Rollouts:
             1 + len(config.vision_config.deepstack_visual_indexes)
         )
         self.block_size = min(128, a.gen_batch) if a.rtx96 else 32
+        if a.method == "v8a":
+            # One fit block has 64 distinct local prompts. Keep the IPC buffer
+            # independent of the decoder concurrency and queue at most two buffers.
+            self.block_size = 64
         self.buffer = torch.empty(
             (self.block_size * a.image_tokens, width),
             device=policy.device,
@@ -127,7 +131,7 @@ class Rollouts:
                 "kv_cache_memory_bytes": a.kv_gib * 2**30,
                 "enforce_eager": a.eager,
                 "seed": a.seed,
-                "disable_log_stats": True,
+                "disable_log_stats": not (a.method == "v8a" and a.command == "speed"),
             }
             torch.cuda.synchronize()
             self.call(
@@ -173,8 +177,10 @@ class Rollouts:
         eos = p.eos.tolist()
         forbidden = [cfg.image_token_id, cfg.video_token_id, cfg.vision_start_token_id]
         result = []
-        fast = getattr(p.a, "fast_rollout", False)
-        batch_rng = fast and getattr(p, "batch_rng", False) and temp == 0.8
+        v8 = getattr(p.a, "method", None) == "v8a"
+        fast = v8 or getattr(p.a, "fast_rollout", False)
+        queue_limit = 128 if v8 else 256
+        batch_rng = not v8 and fast and getattr(p, "batch_rng", False) and temp == 0.8
         timing = {
             "visual_prepare_s": 0.0,
             "worker_s": 0.0,
@@ -186,7 +192,7 @@ class Rollouts:
         size = getattr(self, "block_size", 32)
         blocks = list(requests(rows, temp, size))
         # Queue multiple IPC buffers together for gate/test/history. One blocking
-        # generate per 256 prompts instead of waiting for the longest sample
+        # generate per queue instead of waiting for the longest sample
         # at every buffer boundary. Do not enlarge the on-device image buffer.
         pending = 0
         refresh = True
@@ -229,12 +235,14 @@ class Rollouts:
             if fast:
                 pending += len(block)
                 more = (
-                    index + 1 < len(blocks) and pending + len(blocks[index + 1]) <= 256
+                    index + 1 < len(blocks)
+                    and pending + len(blocks[index + 1]) <= queue_limit
                 )
                 data, stats = self.call((*request, batch_rng, more))
                 for k, v in stats.items():
-                    timing[k] += v
+                    timing[k] = timing.get(k, 0) + v
                 if not more:
+                    timing["submissions"] = timing.get("submissions", 0) + 1
                     pending = 0
                     refresh = False
             else:
@@ -269,6 +277,15 @@ def sync(model, params):
         raise RuntimeError(
             f"vLLM did not load the complete decoder: {sorted(expected - loaded)[:5]}"
         )
+
+
+def preemptions(llm):
+    # vLLM 0.17.1 exposes counters only when statistics are enabled.
+    try:
+        metrics = llm.get_metrics()
+    except (AttributeError, AssertionError, RuntimeError, NotImplementedError):
+        return None
+    return next((m.value for m in metrics if m.name == "vllm:num_preemptions"), None)
 
 
 def decode(
@@ -330,10 +347,15 @@ def decode(
         if temp != 0.8:
             raise ValueError("Batch sampling is for unpaired fit only")
         torch.cuda.manual_seed(all_records[0][3])
+    before = preemptions(llm) if getattr(llm, "matc_measure_cache", False) else None
     started = time.perf_counter()
     outputs = llm.generate(prompts, sampling_params=settings, use_tqdm=False)
     if timing is not None:
         timing["vllm_s"] = time.perf_counter() - started
+        if before is not None:
+            after = preemptions(llm)
+            if after is not None:
+                timing["preemptions"] = int(after - before)
     answers = []
     for (ids, _, n, _), output in zip(all_records, outputs, strict=True):
         if list(output.prompt_token_ids) != ids:
@@ -374,6 +396,7 @@ def worker(conn):
 
     options, weights, buffer = conn.recv()
     llm = LLM(**options)
+    llm.matc_measure_cache = not options["disable_log_stats"]
     params = {k: rebuild_cuda_tensor(*args) for k, args in weights.items()}
     buf = rebuild_cuda_tensor(*buffer)
     try:

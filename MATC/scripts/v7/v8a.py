@@ -5,6 +5,7 @@ import math
 import random
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
@@ -85,6 +86,8 @@ class V8Run(Run):
             block = [
                 (b, freeze_logps(p, b) if j else None) for j, b in enumerate(batches)
             ]
+        if self.bench:
+            self.rollouts[stage] = getattr(p, "rollout_profile", {}).copy()
         self.log("rollout", stage=stage, step=step, updates=n, **stats)
         return block
 
@@ -114,6 +117,29 @@ class V8Run(Run):
             block = self.block(pool, step, min(4, end - step), seed, stage)
             self.apply_block(opt, block, step, stage)
 
+    def save_during(self, opt, path, inference=None):
+        """Overlap the write only with read-only generation/scoring, never an update."""
+        best = path.stem == "best"
+        name = "save_" + path.stem
+        with self.phase(name + "_stage"):
+            snap, disk = opt.stage_snapshot(
+                path, best, 0 if best else opt.cache_budget()
+            )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(opt.write_snapshot, snap, disk, self.policy.device)
+            result = inference() if inference else None
+            with self.phase(name):
+                job.result()
+        self.io.append(
+            {
+                "name": name,
+                "write_s": snap["write_s"],
+                "disk_bytes": snap["disk_bytes"],
+                "cached_bytes": snap["cached_bytes"],
+            }
+        )
+        return snap, result
+
     def trials(self, opt, choices, pool, gate, warm, seed, folder):
         p = self.policy
         vision = self.branches[1]
@@ -124,34 +150,47 @@ class V8Run(Run):
         undo = SparseAdam(p.model, vision, union)
         opt.select({})
         risks = {k: r for k, (_, r) in choices.items()}
-        with self.phase("save_warm"):
-            original = opt.snapshot(folder / "warm.pt")
-        block = self.block(pool, warm, self.a.h, seed, "trial")
+        original, block = self.save_during(
+            opt,
+            folder / "warm.pt",
+            lambda: self.block(pool, warm, self.a.h, seed, "trial"),
+        )
         results = {}
         best = None
         winner = "text"
+
+        def score(branch):
+            with self.phase("gate", branch=branch):
+                return dp.gate_scores(p, gate, self.a.draws, seed + 300000)
+
         for i, name in enumerate(["text", *choices]):
             if i:
                 with self.phase("restore_warm", branch=name):
                     undo.apply()
                     opt.restore(original)
+                    if i == len(choices):
+                        # No further rewind. Reclaim VRAM and let the OS
+                        # drop these pages before the last candidate runs.
+                        original["path"].unlink()
+                        del original
                     opt.select(choices[name][0])
             self.apply_block(opt, block, warm, name)
-            with self.phase("gate", branch=name):
-                scores = dp.gate_scores(p, gate, self.a.draws, seed + 300000)
             if not i:
-                base = scores
+                # Text is always the first incumbent. Read its weights for
+                # the gate while writing optimizer state from the same step.
+                best, base = self.save_during(
+                    opt, folder / "best.pt", lambda: score("text")
+                )
             else:
-                results[name] = scores
+                results[name] = score(name)
             # Count ALL candidates at every interim comparison. Unseen
             # candidates have zero paired advantage, so cannot win yet.
             winner, report = decide(
                 base, {k: results.get(k, base) for k in choices}, risks
             )
-            if i < len(choices) and winner == name:
-                with self.phase("save_best", branch=name):
-                    del best
-                    best = opt.snapshot(folder / "best.pt", best=True)
+            if 0 < i < len(choices) and winner == name:
+                del best
+                best, _ = self.save_during(opt, folder / "best.pt")
         if winner != name:
             with self.phase("restore_best", branch=winner):
                 undo.apply()
@@ -163,6 +202,8 @@ class V8Run(Run):
         a = self.a
         vision = self.branches[1]
         self.timings = {}
+        self.rollouts = {}
+        self.io = []
         warm = 4 if self.bench else math.ceil(0.15 * self.total)
         gate = parts["gate"][:32] if self.bench else parts["gate"]
         cal = parts["vision"][: 2 * a.batch] if self.bench else parts["vision"]
@@ -244,6 +285,11 @@ class V8Run(Run):
         )
         p.encode_one.cache_clear()
         info["timings_s"] = self.timings
+        # save_* (excluding the stage suffix) is the exposed wait. Full
+        # concurrent write durations live in per-rank diagnostics only.
+        info["io_exposed_s"] = sum(
+            v for k, v in self.timings.items() if k.startswith(("save_", "restore_"))
+        )
         return info
 
     def benchmark(self, tr):
@@ -278,10 +324,20 @@ class V8Run(Run):
                 / 4
             )
         info["stats"] = self.time_info()
+        info["fit_rollout_step_s"] = self.timings["fit_rollout"] / 4
+        info["fit_only_hours_at_task_rate"] = {
+            str(n): round(info["fit_step_s"] * n / 3600, 2) for n in (500, 600, 2700)
+        }
+        info["fit_only_steps_24h_at_task_rate"] = int(86400 / info["fit_step_s"])
         monitor = getattr(self.policy, "monitor", None)
         write_json(
             self.out / f"memory-rank{dp.rank()}.json",
-            {"trainer": self.time_info(), "device": monitor.stats() if monitor else {}},
+            {
+                "trainer": self.time_info(),
+                "device": monitor.stats() if monitor else {},
+                "rollouts": self.rollouts,
+                "writes": self.io,
+            },
         )
         dp.barrier()
         if not dp.rank():

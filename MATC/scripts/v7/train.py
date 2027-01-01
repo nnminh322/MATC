@@ -624,6 +624,10 @@ def train(a, schedule):
         flush=True,
     )
     floor = 76 if a.backbone in ("7b", "q3-8b") else 42
+    if a.method == "v8a" and total - free > 3 * 2**30:
+        raise SystemExit(
+            f"GPU {dp.rank()} already has {(total - free) / 2**30:.2f} GiB in use. Retry with two idle GPUs."
+        )
     if free < floor * 2**30:
         raise SystemExit(
             f"Insufficient free VRAM for preset. Free at least {floor} GiB or use 3b."

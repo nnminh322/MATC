@@ -3,6 +3,8 @@
 import copy
 import math
 import shutil
+import time
+from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
@@ -125,17 +127,66 @@ class JointAdam:
             for key in ("exp_avg", "exp_avg_sq", "step"):
                 yield state[key]
 
+    def cache_budget(self):
+        """Bound incremental warm cache; reserve the incumbent and trial workspace."""
+        device = self.text[0][1].device
+        if device.type != "cuda":
+            return 0
+        free, _ = torch.cuda.mem_get_info(device)
+        # Subtract all allocations outside PyTorch (including the vLLM worker),
+        # observed peak live trainer state, incumbent FP32 master and 14 GiB
+        # for allocator fragmentation, future activations, NCCL and sparse grads.
+        spare = (
+            free
+            + torch.cuda.memory_reserved(device)
+            - torch.cuda.max_memory_allocated(device)
+        )
+        return max(0, min(4 * 2**30, spare - 4 * self.count // dp.world() - 14 * 2**30))
+
     @torch.no_grad()
-    def snapshot(self, path, best=False):
-        # torch.save streams individual storages. Never build a CPU state_dict copy.
-        torch.save(list(self.tensors(not best)), path)
-        return {
+    def stage_snapshot(self, path, best=False, cache_bytes=0):
+        # Clones stay on the owning device. Disk tensors are borrowed read-only
+        # until save completes. Cache whole tensors only, including the small Adam counters.
+        disk = []
+        cached = {}
+        for i, value in enumerate(self.tensors(not best)):
+            if not best and value.nbytes <= cache_bytes:
+                cached[i] = value.detach().clone()
+                cache_bytes -= value.nbytes
+            else:
+                disk.append(value)
+        snap = {
+            "cached": cached,
+            "cached_bytes": sum(v.nbytes for v in cached.values()),
             "path": path,
             "masters": [m.detach().clone() for _, m in self.text] if best else None,
             "mask": self.mask,
             "vision": self.vis.master(),
             "adam": copy.deepcopy(self.vis.opt.state_dict()) if self.vis.opt else None,
         }
+
+        return snap, disk
+
+    @staticmethod
+    @torch.no_grad()
+    def write_snapshot(snap, disk, device):
+        start = time.monotonic()
+        # A new Python thread has no inherited CUDA device/stream. A separate
+        # stream lets D2H proceed alongside inference. No model operations here.
+        with (
+            torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
+            torch.cuda.stream(torch.cuda.Stream(device=device))
+            if device.type == "cuda"
+            else nullcontext(),
+        ):
+            torch.save(disk, snap["path"])
+        snap["write_s"] = time.monotonic() - start
+        snap["disk_bytes"] = snap["path"].stat().st_size
+        return snap
+
+    def snapshot(self, path, best=False, cache_bytes=0):
+        snap, disk = self.stage_snapshot(path, best, cache_bytes)
+        return self.write_snapshot(snap, disk, self.text[0][1].device)
 
     @torch.no_grad()
     def restore(self, snap):
@@ -144,8 +195,16 @@ class JointAdam:
             snap["path"], map_location="cpu", weights_only=True, mmap=True
         )
         masters = snap["masters"]
-        for target, value in zip(self.tensors(masters is None), saved, strict=True):
-            target.copy_(value)
+        cached = snap["cached"]
+        cursor = 0
+        for i, target in enumerate(self.tensors(masters is None)):
+            if i in cached:
+                target.copy_(cached[i])
+            else:
+                target.copy_(saved[cursor])
+                cursor += 1
+        if cursor != len(saved):
+            raise RuntimeError("Unexpected extra tensors in V8-A snapshot")
         del saved
         if masters is not None:
             for (_, m), value in zip(self.text, masters, strict=True):

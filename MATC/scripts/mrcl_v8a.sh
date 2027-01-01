@@ -12,12 +12,16 @@ unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF MATC_SHORT_STOP_AT
 if [[ -x "$root/.venv-vllm/bin/python" ]]; then
     export PATH="$root/.venv-vllm/bin:$PATH"
 fi
+# Refuse a shared card without stopping or modifying any other jobs.
+if [[ ${1:-bench} == bench || ${1:-bench} == train ]]; then
+    python -m scripts.v7.v8_preflight
+fi
 mkdir -p "$root/runs"
 if (( $# > 1 )); then echo "Usage: bash scripts/mrcl_v8a.sh bench|train" >&2; exit 2; fi
 runner=(python -m torch.distributed.run --standalone --nproc_per_node=2 run.py)
 args=(--method v8a --engine vllm --benchmark mrcl --profile full --backbone q3-4b
       --download --workers 1 --data-dir "$DATA_DIR" --seed "${SEED:-42}"
-      --kv-gib "${KV_GIB:-8}" --gen-batch "${GEN_BATCH:-48}"
+      --kv-gib "${KV_GIB:-14}" --gen-batch "${GEN_BATCH:-96}"
       --micro-batch "${MICRO_BATCH:-4}" --micro-tokens "${MICRO_TOKENS:-4096}")
 case "${1:-bench}" in
     bench)

@@ -235,8 +235,8 @@ def arguments(argv=None):
                 "V8-A has its own GSPO schedule and benchmark. Disable V7 speed options."
             )
         a.rtx96 = a.short_mrcl = True  # distributed probes, seen-task eval
-        a.kv_gib = a.kv_gib or 8
-        a.gen_batch = a.gen_batch or 48
+        a.kv_gib = a.kv_gib or 14
+        a.gen_batch = a.gen_batch or 96
         a.micro_batch = a.micro_batch or 4
         a.micro_tokens = a.micro_tokens or 4096
         if a.command == "speed" and not a.output_dir:
