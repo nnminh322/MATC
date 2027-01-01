@@ -1,5 +1,5 @@
 \documentclass{article}
-\usepackage{cuted,microtype,graphicx,booktabs,array,hyperref}
+\usepackage{microtype,graphicx,booktabs,array,hyperref}
 \newcommand{\theHalgorithm}{\arabic{algorithm}}
 \usepackage{icml2027}
 \usepackage[T1]{fontenc}
@@ -31,33 +31,78 @@ We show which part of the score depends on the positions of sensitive tokens and
 \end{abstract}
 
 \section{Introduction}
+\label{sec:intro}
 
-A vision encoder produces a shared representation of an image before the language decoder receives a question. Each question supervises only a fraction of the information in that representation. An encoder update can therefore change features that earlier tasks rely on while having little effect on the current answer. In replay-free continual learning, the learner has no access to earlier images or questions with which to detect this interference. Freezing the encoder preserves the visual features available to the decoder, but it also limits adaptation to distinctions those features retain.
+Reinforcement learning with verifiable rewards (RLVR) allows a vision-language model (VLM) to improve its reasoning from the correctness of its own answers. In continual post-training, the model encounters new visual domains and reasoning tasks in sequence. Storage, privacy, or licensing constraints can preclude retaining earlier images and questions. The learner must then acquire each new skill using only the current task's supervision, preserve the skills acquired so far, and answer questions from all tasks with a single model at inference. Reinforcement fine-tuning can reduce forgetting relative to supervised fine-tuning \citep{lai2026rft}, yet substantial forgetting persists across diverse multimodal reasoning tasks \citep{luo2026cpo,lou2026rapo}.
 
-One way to relax this constraint is to select a small subset of visual parameters to update, often called a \emph{ticket} \citep{frankle2019lottery,zhang2024gps}. Under reinforcement learning from verifiable rewards (RLVR), the natural signal for selection is the policy gradient estimated from sampled responses. Its reliability depends on how the decoder currently uses the image. A single reward covers an entire response, even when only a few predictions depend strongly on visual evidence. Moreover, the decoder may initially ignore features it will learn to use. A weak gradient at task entry is thus compatible with both a feature needed for future learning and a feature worth preserving for earlier tasks.
+A natural starting point is to freeze the pretrained vision encoder and train the language decoder. The decoder can learn which visual features to attend to, how to combine them with the question, and how to reason over the evidence it extracts. All of these changes leave the visual representation available to earlier tasks intact. This strategy has a limit. The decoder can recover only distinctions that survive the mapping from images to visual tokens. If that mapping discards information required by the new task, further decoder training alone cannot recover it. Adapting the encoder then becomes necessary, precisely when the learner has lost access to the earlier data needed to assess the consequences of changing it.
 
-We develop Modality-Aware Ticket Calibration (MATC) around this ambiguity. We first let the full decoder adapt to the task with the encoder fixed. We then trace the influence of spatial detail on individual predictions back to visual channels. To decide which channels to train, we estimate how their proposed updates would affect earlier behavior and test the resulting tickets against continued decoder training. This yields three contributions.
+\paragraph{Modality mismatch.}
+The vision transformer (ViT) encodes dense spatial and semantic information independently of the question. Every question about the same image draws on that shared representation. The decoder, in turn, conditions each prediction on the question and the response prefix. It can change how it uses a feature in a particular context while preserving the feature itself. Changing the encoder can alter that feature for every context in which it is used.
+
+The supervision for an encoder update is much narrower. A question constrains only those aspects of the representation that affect the reward for its answer. A visual update can improve that reward while moving the representation in other directions that the current question leaves unconstrained. Earlier tasks may be sensitive to precisely those directions. The decoder can also forget how to use a preserved feature. The additional risk of opening the encoder is that it changes the evidence available even to a decoder that retains its earlier reasoning skills. This gives us a reason to be particularly selective about which visual parameters to update.
+
+\paragraph{Blind spots in rollout calibration.}
+A direct way to restrict adaptation is to select a sparse set of trainable parameters, or \emph{ticket} \citep{frankle2019lottery,zhang2024gps}. In RLVR, one can sample responses at task entry and rank parameters by the resulting policy gradients. The difficulty is that the branch that calls for especially selective updates receives its supervision through the other branch. The verifier scores a completed text response. To reach the ViT, the gradient of the policy loss passes through the decoder and the visual projections. Along this path, the decoder can attenuate some directions much more than others. A large response to changes in the decoder can therefore coexist with a weak gradient for the visual features on which the answer depends.
+
+Two further effects complicate selection. First, the reward covers an entire reasoning trajectory, while direct dependence on visual detail may concentrate in a few predictions \citep{huang2026spotlight}. Once the response prefix contains the relevant evidence, many further predictions can rely largely on text. Their gradient contributions can still vary across rollouts. When this variation outweighs the signal they add, the resulting encoder gradient becomes a poor guide to which channels will improve on fresh images. Under adaptive normalization \citep{kingma2015adam}, even a gradient with little agreement across batches can induce substantial parameter movement. The visual representation can therefore drift while the expected learning gain remains small.
+
+Second, the decoder itself changes during adaptation. A channel may receive little gradient at task entry because the decoder has yet to learn how to use its output. Another channel may receive equally little gradient because it preserves a distinction needed only by earlier tasks. The first may become useful to update and the second costly to disturb. Rescaling the initial gradient leaves this ambiguity unresolved. Repeating calibration after decoder adaptation can reveal newly useful features, but the refreshed gradient still aggregates an entire response and still lacks supervision from earlier tasks.
+
+We introduce \emph{Modality-Aware Ticket Calibration} (MATC) to address both problems. We let the full decoder begin learning before selecting visual parameters. We then identify where its predictions depend on spatial detail and trace those predictions back to feed-forward channels in the ViT. A channel includes both the weights that determine its activation and those that write it into the shared representation. This gives us a unit in which to assess the benefit and the cost of the same proposed change. Finally, the decoder continues to learn during selection. A visual ticket must therefore improve on what the decoder could achieve over the same training steps.
+
+Our contributions are threefold.
 \begin{itemize}
-\item We derive a channel score that uses image-sensitive response tokens to estimate whether a proposed visual update would improve the calibration objective on fresh images.
-\item We combine the sensitivity of earlier answers and visual features to select a sparse ticket under a fixed parameter budget without replay.
-\item We introduce a paired trial that measures the incremental benefit of training the ticket alongside the full decoder and bound the probability of admitting a ticket with nonpositive short-term benefit under independent evaluation.
+\item We derive a visual channel score that tests an ordinary optimizer step on independent images and isolates the contribution of image-sensitive token positions to its estimated gain.
+\item We estimate the cost of each proposed step from the sensitivity of earlier answers and of the visual representation itself, including directions that earlier questions weakly constrain.
+\item We introduce a paired trial against continued full-decoder training and bound the probability of admitting a ticket with nonpositive short-term benefit under independent evaluation.
 \end{itemize}
 
 \section{Related Work}
+\label{sec:related}
 
-\paragraph{Forgetting in continual multimodal learning.}
-\citet{lai2026rft} find that reinforcement fine-tuning can preserve earlier skills better than supervised fine-tuning. The extent of this advantage depends on the tasks. On the MRCL benchmark, \citet{luo2026cpo} observe substantial forgetting and propose continual policy optimization (CPO) to protect important parameters. These comparisons leave open how much forgetting comes from changing the image representation and how much comes from changing the decoder that reads it.
+\subsection{Continual RLVR and forgetting in multimodal models}
 
-\paragraph{Visual evidence in a response.}
-\citet{huang2026spotlight} find that visual dependence can concentrate in a small fraction of generated tokens and use this information to modify policy optimization. In continual learning, the same observation raises a question about parameter selection. Two updates with similar effects on the whole response can differ in their effect on the few tokens that depend on spatial detail. We use this difference to rank visual channels. Every retained update optimizes the original sequence objective.
+Group relative policy optimization (GRPO) \citep{shao2024deepseekmath} estimates the relative quality of responses sampled for the same prompt. Group sequence policy optimization (GSPO) \citep{zheng2025gspo} applies a likelihood ratio and clipping at the sequence level. Both allow a verifier to supervise reasoning without specifying intermediate steps. In continual training, \citet{lai2026rft} find that reinforcement fine-tuning retains earlier capabilities better than supervised fine-tuning across several settings. The MRCL results of \citet{luo2026cpo} show how much performance can still deteriorate when the sequence spans heterogeneous visual domains. Even after choosing the training objective, the learner must decide which parameters to update.
 
-\paragraph{Selecting and protecting parameters.}
-A gradient can identify parameters suited to a new task \citep{zhang2024gps}, while sensitivity estimates can identify changes likely to affect previous behavior \citep{kirkpatrick2017ewc,hwang2026dowser}. Both estimates depend on what the model already uses. Adapting a prediction head before fine-tuning a backbone can reduce feature distortion \citep{kumar2022lpft}. Here the full decoder continues to learn throughout training. Its initial adaptation also gives us a second opportunity to measure which visual features matter, before we decide whether to change any of them.
+Continual methods differ in the evidence they retain about earlier behavior. Continual Prompt Replay regenerates responses to stored prompts under the current policy \citep{luo2026cpr}. When earlier prompts are unavailable, elastic weight consolidation estimates the importance of individual weights from past likelihoods \citep{kirkpatrick2017ewc}. Continual Policy Optimization (CPO) uses parameter movement to regularize policy drift \citep{luo2026cpo}. Retention-aware Policy Optimization (RaPO) exploits variation in drift among trajectories with equal task rewards to shape the learning signal \citep{lou2026rapo}.
+
+For a VLM, the ability to reproduce earlier answers depends jointly on the visual representation and the decoder that reads it. A feature can change substantially with little effect on the likelihood of previously sampled responses. MATC records sensitivity at both interfaces while the images are available. These estimates determine which visual parameters enter the optimizer on the next task. The full decoder continues to optimize the sequence objective.
+
+\subsection{Modality asymmetry and visual grounding}
+
+Modality competition can hinder joint learning even when the modalities are individually informative \citep{huang2022modality}. In contrastive VLMs, the imbalance between the information in an image and its description contributes to the structure of the learned embedding space \citep{schrodi2025two}. MG-CLIP and FPCD study how this geometry changes during continual adaptation and seek to preserve cross-modal alignment \citep{huang2025mgclip,peng2025fpcd}. In continual visual question answering, AIM addresses the imbalance between the size of the language decoder and the smaller visual projection layers \citep{zhang2026aim}. Matching parameter counts would still leave an asymmetry in supervision. It arises because the same visual features support many questions while the reward supervises one response at a time.
+
+Visual dependence can be measured at several levels. VNG-CT estimates how much a training instance requires the image and uses that estimate to route updates \citep{xue2026vng}. Within a response, visual dependence can vary from one position to the next. \citet{li2026vda} exploit this variation in unsupervised continual post-training. VPPO \citep{huang2026spotlight} and VEPO \citep{jin2026visionanchored} use visual dependence to allocate credit during reinforcement learning.
+
+Our selection problem concerns a different unit of generalization. The positions that depend on the image can change across responses to the same prompt, yet a single visual ticket must serve later prompts throughout the task. We aggregate token contributions in the coordinates of each ViT channel and ask whether an update proposed on one set of images also helps at sensitive positions on another. This distinction lets us use token dependence during calibration while training on complete responses after selection.
+
+\subsection{Sparse adaptation and staged unfreezing}
+
+The lottery ticket hypothesis studies whether a sparse subnetwork can be trained successfully from its initialization \citep{frankle2019lottery}. In continual learning, PackNet reserves capacity for successive tasks through iterative pruning \citep{mallya2018packnet}. Other approaches constrain successive updates to orthogonal subspaces \citep{wang2023olora} or limit interference across low-rank adapters \citep{zhang2025lori,dasbiswas2026ella}. We use the term \emph{ticket} for a set of channels that may change during one task. All channels remain active at inference, and a channel may be selected again on a later task.
+
+Sparse adaptation requires a choice of both capacity and location. Gradient-based parameter selection \citep{zhang2024gps} and LoTA \citep{panda2024lota} identify parameters suited to the incoming task. Model-Dowser estimates which multimodal parameters support pretrained generalization and protects them during fine-tuning \citep{hwang2026dowser}. Studies of sparse adapters and RLVR also find that many masks can perform comparably at a given budget \citep{damirchi2025quest,adewuyi2026multiple}. The benefit of limiting capacity alone can therefore obscure the contribution of a particular ranking. In MATC, the raw and visually weighted rankings evaluate the same proposed steps under the same layer quotas.
+
+The timing of selection matters when a downstream module determines which upstream features receive credit. \citet{kumar2022lpft} show that fitting a prediction head before fine-tuning a pretrained backbone can reduce feature distortion. In our setting the downstream module is the full autoregressive decoder. Its adaptation changes the responses from which we estimate visual utility. It also changes the baseline a visual update must exceed. We therefore calibrate after decoder adaptation and compare each ticket with an equally long continuation of decoder training.
+
+\section{Problem Setting}
+\label{sec:setting}
+
+We consider a sequence of multimodal reasoning tasks with known training boundaries. At task $t$, the learner receives the preceding checkpoint, a dataset of image--question pairs, and a verifier. It may retain accumulated sensitivity statistics across tasks. Earlier images, questions and sampled responses are unavailable during subsequent training. At inference, a single model handles all tasks without a task identifier or a task-specific mask.
+
+Let $Z_v(I)$ denote the visual tokens delivered to the decoder for image $I$, including any intermediate visual inputs. The vision parameters $v$ determine the features passed through fixed projections. The decoder parameters $\ell$ determine the conditional distribution of each response token given $Z_v(I)$, the question $x$, and the preceding tokens. For a fixed image, write $J_\ell(Z,x)$ for expected verifier score and $D_i=\partial Z_v(I)/\partial v_i$ for the Jacobian of the visual inputs with respect to channel $i$. To first order, a displacement $u_i$ changes the score by
+\begin{equation}
+ \Delta J_\ell \simeq
+ \underbrace{\big(\nabla_Z J_\ell(Z,x)\big)^\top}_{\text{question-dependent}}
+ \underbrace{D_i u_i}_{\text{shared across questions}} .
+ \label{eq:interface}
+\end{equation}
+For a fixed displacement, changing the question can expose a component of the feature change that the current reward misses. Changing the decoder can have the same effect even when the image and question stay fixed. The former motivates estimating the cost of a visual update from past tasks. The latter motivates delaying the estimate of its benefit until the decoder has begun to adapt. \Cref{app:analysis} derives both effects and relates gradient variability to adaptive updates.
 
 \section{Modality-Aware Ticket Calibration}
 \label{sec:method}
 
-Our goal is to identify visual updates that improve learning on a new task while preserving earlier capabilities. At task $t$ the learner has access to the current images, questions and verifier, together with the model and sensitivity estimates from earlier tasks. Let $v$ denote the vision encoder parameters and $\ell$ the language decoder parameters. We train all of $\ell$, including the input embeddings and output head, throughout the task using group sequence policy optimization (GSPO) \citep{zheng2025gspo}. We refer to this training rule with $v$ fixed as \emph{Full Text}.
+MATC keeps the entire language decoder trainable throughout each task, including the input embeddings and output head. We call training this decoder with a frozen vision encoder \emph{Full Text}. Starting from Full Text, we estimate which visual channels could help the current task, select tickets under a budget, and decide whether to train one alongside the decoder. All training steps use GSPO (\cref{app:objective}).
 
 \subsection{Identifying visual channels from rollouts}
 \label{sec:blind}
@@ -124,7 +169,7 @@ A response can also receive more total weight simply because it depends more hea
 
 \subsection{Selecting a ticket under the risk of forgetting}
 
-The gain score measures how much a channel may help the current task. We also need to estimate what changing it could cost earlier tasks. Because the encoder supplies the same representation to every question about an image, a displacement invisible to the current question can still affect earlier answers (\cref{eq:readout}). The current rollouts alone cannot identify those directions.
+The gain score measures how much a channel may help the current task. We also need to estimate what changing it could cost earlier tasks. Because the encoder supplies the same representation to every question about an image, a displacement invisible to the current question can still affect earlier answers (\cref{eq:interface}). The current rollouts alone cannot identify those directions.
 
 \paragraph{Recording sensitivity before discarding a task.}
 For each eligible visual coordinate $j$ of channel $i$, we accumulate the squared gradient of earlier response log likelihoods, $\Omega^\pi_{ij}$. This captures dependence expressed in past answers. Visual details that past questions rarely queried may contribute little to this statistic. We therefore also estimate how strongly channel $i$ can change the normalized visual features themselves. We accumulate their squared Jacobian norm per parameter as $\Omega^Z_i$, initialized from the pretrained model on the first task's fitting images. \Cref{app:history} gives the estimators and normalization.
@@ -168,7 +213,7 @@ For such a ticket, each nonnegative factor in \cref{eq:gate} has expectation at 
 
 The gate sees only the current task. It cannot establish retention, and an early lead can reverse. Its power also depends on the number of images. With two tickets and 512 images, even the most favorable distribution of paired scores needs a mean gain of at least $0.925$ percentage points. Small gains and gains that emerge later can escape the gate.
 
-\begin{strip}
+\twocolumn[{
 \section{Experiments}
 \label{sec:experiments}
 \noindent\textbf{MRCL on Qwen3-VL-4B (\%)}\hfill\citep[Table~2]{luo2026cpo}\par
@@ -197,7 +242,7 @@ Ours & -- & -- & -- & -- & -- & -- & -- & -- \\
 \end{tabular*}
 \endgroup
 \vspace{10pt}
-\end{strip}
+}]
 
 \section{Discussion}
 
