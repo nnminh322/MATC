@@ -1,4 +1,8 @@
-# MATC V7 · Hướng dẫn chạy từ A đến Z
+# MATC · Hướng dẫn chạy từ A đến Z
+
+## V8-A · Full Text và MATC trên Vision
+
+[Xem benchmark hai GPU, cấu hình GSPO, bộ nhớ và hướng dẫn chạy V8-A](MATC/README.md#v8a). Các lệnh V7 bên dưới vẫn dùng ticket cho cả Text và Vision.
 
 ## Benchmark riêng trên hai GPU
 

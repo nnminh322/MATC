@@ -103,6 +103,7 @@ def compare(paths, out=None):
         }.items():
             c.setdefault(key, val)
         settings = {k: c.get(k) for k in KEYS}
+        settings["objective"] = "gspo" if c["method"] == "v8a" else "v7"
         settings["retained"] = [item["steps"] for item in r["reports"]]
         if ref is None:
             ref = settings
@@ -141,7 +142,7 @@ def compare(paths, out=None):
         f"{c['engine']} · {c['world_size']} GPU · Steps {settings['retained']} · {c['batch']} × G={c['group']} · LR {c['lr']} · cap {c['max_new_tokens']} · test {c['eval_limit'] or 'all'} · {c['reward']}",
         "",
         f"Test repetition penalty {c['eval_repetition_penalty']} · {sum(settings['retained'])} retained steps"
-        + (" · reduced 4B budget (paper: 2700)" if c["rtx96"] else ""),
+        + (" · reduced 4B budget (paper: 2700)" if c["rtx96"] and sum(settings["retained"]) < 2700 else ""),
         "",
         row(header),
         row(["---"] + ["---:"] * (len(header) - 1)),
@@ -167,8 +168,9 @@ def compare(paths, out=None):
             else avg(v["percent"][k] for v in g.values())
             for k in METRICS
         ]
-        if name == "matc":
-            ours = [f"MATC (ours, {sum(settings['retained'])} steps)"] + last + vals[:3]
+        if name in ("matc", "v8a"):
+            label = "MATC V8-A" if name == "v8a" else "MATC"
+            ours = [f"{label} (ours, {sum(settings['retained'])} steps)"] + last + vals[:3]
         opened = avg(
             sum(z["winner"] != "text" for z in v["reports"]) for v in g.values()
         )

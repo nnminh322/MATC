@@ -122,7 +122,10 @@ def update_history(policy, branches, history, fit, anchor=False):
                 )
                 history["z"][key] = history["z"].get(key, 0) + x
     if not anchor:
-        active = text if policy.a.method == "text" else text + vision
+        history_groups = {"text": [text], "v8a": [vision]}.get(
+            policy.a.method, branches
+        )
+        active = [g for branch in history_groups for g in branch]
         params = activate(policy.model, parameters(active))
         before = policy.tokens, policy.completions, policy.truncated
         answers, _ = policy.sample(rows, 1.0)
@@ -138,7 +141,7 @@ def update_history(policy, branches, history, fit, anchor=False):
             # Sum the per-sequence squares, never square a reduced batch gradient.
             for k in sorted(pi):
                 sum_tensor(pi[k])
-        for gs in [text] if policy.a.method == "text" else branches:
+        for gs in history_groups:
             normalize_add(
                 history["pi"], {k: pi[k] for k in sorted(parameters(gs))}, capacity(gs)
             )
@@ -178,7 +181,7 @@ def rank(gs, scores, cost, budget):
 def calibrate(policy, gs, rows, history, budget, visual):
     """Stream B against A. Keep A gradients on CPU and bound accelerator memory."""
     a = policy.a
-    both = visual and a.method in ("matc", "answer")
+    both = visual and a.method in ("matc", "answer", "v8a")
     names = ["gain", "vis"] if both else ["gain"]
     params = activate(policy.model, parameters(gs))
 

@@ -1,5 +1,39 @@
 # MATC: Modality-Aware Ticket Calibration for Continual VLM Reasoning
 
+<a id="v8a"></a>
+## V8-A · Full Text và MATC trên Vision
+
+### Benchmark trên hai RTX 6000 Pro 96 GiB, máy chủ 31 GiB RAM
+
+Chạy khi cả hai GPU đã được cấp cho job. Script dùng môi trường `/data/matc/.venv-vllm`, cache `/data/matc/hf_cache` và dữ liệu `/data/matc/data`. Nếu thiếu dữ liệu, script tải và lập chỉ mục với một worker. Có thể đổi thư mục gốc qua `MATC_ROOT`.
+
+```bash
+cd /root/vlegalbenchV2/draft/matc-v7/MATC && git pull --ff-only origin main && CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_v8a.sh bench
+```
+
+Lệnh chỉ benchmark **Navigation** vì task này từng làm máy hết RAM. Có thể đặt `TASK=MedBookVQA` để đo riêng task đầu. Mỗi lần chạy tạo thư mục mới `/data/matc/runs/v8a-bench-*/`. Benchmark không đọc checkpoint V7, không dùng tập test và không khởi chạy main.
+
+- Script chạy bốn bước Text trên model tạm, calibration 64 ảnh, ba nhánh thử mỗi nhánh bốn bước, gate 32 ảnh × 4 lượt, bốn bước sau gate và cập nhật history trên tám ảnh. Tổng cộng 20 bước optimizer thực, trong đó 12 bước nằm trên quỹ đạo được chọn. Nếu thiếu đề xuất, benchmark thêm mask đo tải và ghi tên vào `synthetic_trials`. Main không thêm mask.
+- Đọc `report.json` khi `complete=true`. `fit_step_s` gồm rollout, tính log-prob cũ và cập nhật sau gate. `timings_s` tách thời gian calibration, từng nhánh, gate và I/O. `memory` có số liệu từng GPU, RAM khả dụng thấp nhất và mức swap cao nhất toàn máy khi đọc được NVML và /proc. Xem thêm `benchmark.log`, `events.jsonl` và `gpu-rank*.jsonl` nếu tiến trình dừng sớm.
+- Đối chiếu HF/vLLM trước và sau lượt chạy. Trong `events.jsonl`, `text_norms` và `vision_norms` đo gradient trước clipping. Mức Vision bằng 0 là dự kiến ở nhánh Text. Kết quả gate thu nhỏ chỉ phục vụ đo tải. Một task không đủ để suy ra độ chính xác hay thời gian toàn bộ MRCL.
+
+### Bộ nhớ và dung lượng tạm
+
+Mỗi GPU giữ một policy BF16, một worker vLLM và một nửa master weights cùng hai moment FP32 của Text. Mặc định KV 8 GiB, 48 chuỗi đồng thời, micro-batch tối đa 4 và ngân sách 4.096 vị trí có padding. Có thể điều chỉnh bằng `KV_GIB`, `GEN_BATCH`, `MICRO_BATCH`, `MICRO_TOKENS`. Trần sinh vẫn là 2.048 token. Không tạo LLM tham chiếu hoặc Fisher Text.
+
+Các nhánh chạy lần lượt. Để khôi phục chính xác, script ghi tạm master và hai moment lúc kết thúc warm-up, cùng hai moment của nhánh tốt nhất lên ổ cục bộ. Master của nhánh tốt nhất ở trên GPU. Script kiểm tra dung lượng trống theo số tham số Text thực tế, khoảng **77 GiB** cho 4B gồm 2 GiB dự phòng. Nên có ít nhất **90 GiB trống** khi đã tải đủ model và dữ liệu để main còn chỗ cho checkpoint. Các rank đọc lại từng tensor qua mmap. Thư mục `trials-r*` tự dọn khi thoát bình thường. Nếu máy bị SIGKILL, kiểm tra dung lượng và các thư mục tạm của job đã dừng trước khi chạy tiếp.
+
+### Cấu hình main và phạm vi đối chiếu với CPO
+
+V8-A mở toàn bộ language model, embedding và `lm_head` từ đầu. Merger và DeepStack đóng băng. Chỉ các kênh MLP của ViT được gate chọn mới có quyền cập nhật. Hạn mức Vision giữ như V7, bằng 0,5% tổng số tham số MLP đủ điều kiện của hai nhánh. Lịch sử Fisher và độ nhạy đặc trưng chỉ được tính cho Vision.
+
+- Dùng [cấu hình GSPO 4B của CPO](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/scripts/GSPO-CL-4B/gspo.sh) và cách tính [loss của TRL 0.27](https://github.com/huggingface/trl/blob/v0.27.0/trl/trainer/grpo_trainer.py). Mỗi bước gồm 32 prompt × 8 câu trả lời trên cả hai GPU. Reward MRCL gồm accuracy và length reward, chuẩn hóa trong nhóm. Nhiệt độ 0,8, tỷ lệ xác suất theo chuỗi, clip [0,9997, 1,0004], trung bình theo câu, KL bằng 0. AdamW với LR đỉnh 5e-6, warm-up 10%, cosine, weight decay 0,1 và clip norm toàn cục 1.
+- Một block sinh tối đa 128 prompt. Tính advantage trước khi trộn và chia thành bốn lát rời nhau. Mỗi câu được dùng một lần trong mỗi nhánh. Các lát sau dùng log-prob của policy lúc sinh. Block ngắn lại ở ranh giới các pha. Ba nhánh thử dùng chung block sinh từ checkpoint warm-up, cùng optimizer ban đầu và lịch LR. Khi chọn xong, giữ cả trọng số và moment của nhánh thắng.
+- Trước gate, giữ riêng theo ảnh 128 mẫu calibration Vision và tối đa 512 mẫu gate. Sau 15% số bước học Text, MATC đề xuất Gain và Vis. Mỗi đề xuất phải vượt Text trên gate ghép cặp. Sau khi khóa lựa chọn, đưa tất cả câu hợp lệ của task hiện tại trở lại tập train, kể cả câu cùng ảnh. Vẫn loại ảnh test và ảnh trùng task trước.
+- Đây là phép đối chiếu **cùng mục tiêu RL nền**. V8-A dùng MATC cho Vision, không thêm [hạng phạt theo mask riêng của CPO](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/src/trainer/grpo_trainer_cl.py). Phạm vi tham số, cách chia dữ liệu, backend và chi phí thử nhánh khác CPO. Không coi các kết quả công bố là thí nghiệm ghép cặp.
+
+Khi quyết định chạy main, đổi `bench` thành `train`. Lịch mặc định là 300 bước MedBookVQA và 600 bước mỗi task còn lại, tổng 2.700 bước giữ lại. Đánh giá toàn bộ test của các task đã gặp sau mỗi task. Xem `live.md` trong `/data/matc/runs/v8a-4b-s42/` và `table.md` sau khi hoàn tất. Script tự nối từ `last.pt` của **task đã hoàn thành** trong cùng cấu hình V8-A. Nếu bị ngắt giữa task, chạy lại task đó từ đầu. Chọn `V8_OUT` mới để mở run khác.
+
 <a id="kernel-bench"></a>
 ## Đo riêng gradient thưa, checkpointing và padding trên hai GPU
 

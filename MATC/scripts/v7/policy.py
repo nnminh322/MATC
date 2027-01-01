@@ -130,7 +130,9 @@ class Policy:
             eos if isinstance(eos, list) else [eos], device=self.device
         )
 
-        self.encode_one = lru_cache(maxsize=32)(self._encode_one)
+        self.encode_one = lru_cache(
+            maxsize=16 if getattr(a, "method", None) == "v8a" else 32
+        )(self._encode_one)
 
     def _encode_one(self, path, question, task=None, mode="v7"):
         full = mode in ("train", "eval")
@@ -311,6 +313,8 @@ class Policy:
         logits = model(**prompt, use_cache=False, logits_to_keep=y.size(1) + 1).logits[
             :, :-1
         ]
+        if getattr(self.a, "method", None) == "v8a":
+            logits = logits / 0.8
         if getattr(self.a, "bucket", False):
             return TokenLogP.apply(logits, y)
         logits = logits.float()
@@ -349,7 +353,13 @@ class Policy:
         self.answer_adv = (
             advantage(acc).flatten() if vis and self.a.method == "answer" else None
         )
-        adv = advantage(rewards).flatten()
+        if getattr(self.a, "method", None) == "v8a":
+            adv = (
+                (rewards - rewards.mean(1, keepdim=True))
+                / (rewards.std(1, keepdim=True) + 1e-4)
+            ).flatten()
+        else:
+            adv = advantage(rewards).flatten()
         changed = acc.amax(1) != acc.amin(1)
         stats = {
             "contrast": int(changed.sum()),
@@ -382,7 +392,33 @@ class Policy:
                 )
         return (rows, answers, adv, total, weights), stats
 
+    def gspo_backward(self, batch, old=None, weighted=False):
+        from src.matc_visual import compute_weighted_rlvr_loss
+
+        from . import parallel as dp
+
+        rows, answers, adv, _, weights = batch
+        self.model.train()
+        self.model.zero_grad(set_to_none=True)
+        for idx, inp, y, mask in self.chunks(rows, answers):
+            lp = self.logp(self.model, inp, y, mask)
+            loss = compute_weighted_rlvr_loss(
+                lp,
+                None if old is None else old[idx, : y.size(1)],
+                mask,
+                adv[idx],
+                token_weights=weights[idx, : y.size(1)] if weighted else None,
+                importance_sampling_level="sequence",
+                loss_type="grpo",
+                epsilon_low=3e-4,
+                epsilon_high=4e-4,
+                beta=0.0,
+            )
+            (loss * (len(idx) / (len(rows) * dp.world()))).backward()
+
     def backward(self, batch, weighted=False):
+        if getattr(self.a, "method", None) == "v8a":
+            return self.gspo_backward(batch, weighted=weighted)
         rows, answers, adv, total, weights = batch
         if weighted and self.answer_adv is not None:
             adv = self.answer_adv

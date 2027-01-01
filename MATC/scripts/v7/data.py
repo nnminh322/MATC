@@ -321,11 +321,14 @@ def read_data(args):
         ids = list(groups)
         random.Random(f"groups/{args.seed}/{t}").shuffle(ids)
         cal = args.cal
+        v8 = getattr(args, "method", None) == "v8a"
+        text_count = 0 if v8 else cal
+        held = text_count + cal
         gate = min(
             args.gate,
-            max(0, len(ids) - 2 * cal - (4 if args.profile == "smoke" else 256)),
+            max(0, len(ids) - held - (4 if args.profile == "smoke" else 256)),
         )
-        if len(ids) <= 2 * cal:
+        if len(ids) <= held:
             raise ValueError(
                 f"{t} has only {len(ids)} usable image clusters. Check splits."
             )
@@ -335,14 +338,17 @@ def read_data(args):
         def select(keys, groups=groups):
             return [groups[k][0] for k in keys]
 
-        fit = [r for k in ids[2 * cal + gate :] for r in groups[k]]
+        fit = [r for k in ids[held + gate :] for r in groups[k]]
         random.Random(f"fit/{args.seed}/{t}").shuffle(fit)
         split_sets[t] = {
-            "text": select(ids[:cal]),
-            "vision": select(ids[cal : 2 * cal]),
-            "gate": select(ids[2 * cal : 2 * cal + gate]),
+            "text": select(ids[:text_count]),
+            "vision": select(ids[text_count:held]),
+            "gate": select(ids[held : held + gate]),
             "fit": fit,
             "unique": len(ids),
             "dropped": len(rows) - sum(map(len, groups.values())),
         }
+        if v8:
+            # Released only once the choice is locked. Keep all eligible sibling questions.
+            split_sets[t]["all_fit"] = [r for k in ids for r in groups[k]]
     return split_sets, {t: rows[: args.eval_limit or None] for t, rows in test.items()}

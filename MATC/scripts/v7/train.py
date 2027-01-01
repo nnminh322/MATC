@@ -501,7 +501,10 @@ class Run:
             result["diagnostic_summary"] = diag.summarize(self.reports)
         if len(self.matrix) == len(tasks) + 1:
             result["percent"] = metrics(self.matrix)
-        save(self.out / "last.pt", dict(**result, history=self.history))
+        checkpoint = dict(**result, history=self.history)
+        if getattr(self.a, "method", None) == "v8a":
+            checkpoint["model"] = self.policy.model.state_dict()
+        save(self.out / "last.pt", checkpoint)
         if not dp.rank():
             from .table import live
 
@@ -656,6 +659,10 @@ def train(a, schedule):
 
                 check_decoder(p, tr[next(iter(tr))]["fit"][:3])
             with monitor(p):
+                if a.method == "v8a":
+                    from .v8a import V8Run
+
+                    return V8Run(a, p, schedule).execute(tr, te)
                 if a.command == "speed":
                     from .speed import benchmark
 

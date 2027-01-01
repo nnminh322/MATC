@@ -92,7 +92,7 @@ def arguments(argv=None):
         s.add_argument("--seed", type=int, default=42)
         s.add_argument(
             "--method",
-            choices=["matc", "text", "recal", "raw2", "answer", "dense"],
+            choices=["matc", "v8a", "text", "recal", "raw2", "answer", "dense"],
             default="matc",
             help="recal tests only raw Gain after Text",
         )
@@ -177,13 +177,16 @@ def arguments(argv=None):
                 type=Path,
                 help="Benchmark each fit kernel against full backward on identical rollouts, then exit",
             )
+            s.add_argument(
+                "--output-dir", type=Path, help="New V8-A speed report directory"
+            )
             s.add_argument("--budget-file", type=Path, help=argparse.SUPPRESS)
             s.add_argument("--timed-steps", type=integer, default=2)
             s.add_argument(
                 "--speed-tasks",
                 nargs="+",
                 choices=SEQUENCES["mrcl"],
-                default=["MedBookVQA", "We-Math2"],
+                default=None,
             )
             s.set_defaults(profile="full", benchmark="mrcl")
         if name == "plan":
@@ -212,6 +215,32 @@ def arguments(argv=None):
     full = a.profile == "full"
     if full and a.benchmark != "mrcl":
         p.error("full is the MRCL protocol. Use --benchmark mrcl")
+    if a.command == "speed" and a.speed_tasks is None:
+        a.speed_tasks = (
+            ["Navigation"] if a.method == "v8a" else ["MedBookVQA", "We-Math2"]
+        )
+    if a.method == "v8a":
+        if a.command == "speed" and len(a.speed_tasks) != 1:
+            p.error("Choose one --speed-tasks task per V8-A benchmark")
+        if (
+            a.fast_rollout
+            or a.fast_fit
+            or a.fit_kernel != "standard"
+            or a.short_steps
+            or a.short_mrcl
+            or getattr(a, "kernel_report", None)
+            or getattr(a, "budget_file", None)
+        ):
+            p.error(
+                "V8-A has its own GSPO schedule and benchmark. Disable V7 speed options."
+            )
+        a.rtx96 = a.short_mrcl = True  # distributed probes, seen-task eval
+        a.kv_gib = a.kv_gib or 8
+        a.gen_batch = a.gen_batch or 48
+        a.micro_batch = a.micro_batch or 4
+        a.micro_tokens = a.micro_tokens or 4096
+        if a.command == "speed" and not a.output_dir:
+            p.error("V8-A speed requires --output-dir for scratch and telemetry")
     if a.short_steps is not None and (
         not a.short_mrcl or a.short_steps % 14 or a.short_steps < 224
     ):
@@ -275,7 +304,9 @@ def arguments(argv=None):
     a.backbone = a.backbone or ("q3-4b" if full else None)
     a.backbone = a.backbone or ("7b" if a.profile == "main" else "3b")
     a.model = a.model_path or MODELS[a.backbone]
-    if a.command == "speed" and (not full or a.method != "matc" or a.diagnostics):
+    if a.command == "speed" and (
+        not full or a.method not in ("matc", "v8a") or a.diagnostics
+    ):
         p.error("speed times full MRCL with representative MATC tickets")
     if a.engine == "vllm":
         if not full or a.backbone != "q3-4b":
@@ -301,6 +332,13 @@ def arguments(argv=None):
     for k, v in zip(fields, PROFILES[a.profile]):
         if getattr(a, k, None) is None:
             setattr(a, k, v)
+    if a.method == "v8a" and (
+        a.reward != "mrcl"
+        or (a.batch, a.group, a.max_new_tokens, a.image_tokens) != (32, 8, 2048, 512)
+        or a.lr != 5e-6
+        or a.h not in (None, 4)
+    ):
+        p.error("V8-A uses MRCL, B=32, G=8, H=4, 2048/512 tokens, LR=5e-6")
     if a.group < 2 or a.cal % (2 * a.batch):
         p.error("G >= 2 and --cal must be divisible by 2 x --batch")
     if a.epochs:
@@ -334,6 +372,8 @@ def arguments(argv=None):
             suffix = "-short-mrcl"
             if a.short_steps:
                 suffix += f"-{a.short_steps}"
+        if a.method == "v8a":
+            suffix = "-gspo"
         if a.fit_kernel != "standard":
             suffix += "-" + a.fit_kernel
         if a.fast_fit:
@@ -357,6 +397,8 @@ def schedule(a, n, task=None):
     if getattr(a, "epochs", None):
         return math.ceil(a.epochs * n / a.batch)
     if a.profile == "full" and not a.steps:
+        if getattr(a, "method", None) == "v8a":
+            return 300 if task == "MedBookVQA" else 600
         if getattr(a, "short_mrcl", False):
             unit = (getattr(a, "short_steps", None) or 224) // 14
             return unit * (2 if task == "MedBookVQA" else 3)
@@ -371,9 +413,15 @@ def plan(a):
     source = catalog(a.benchmark)
     tr, te = read_data(a) if a.local else ({}, {})
     size = steps = gate = evaluations = 0
-    candidates = {"matc": 2, "text": 0, "recal": 1, "raw2": 2, "answer": 2, "dense": 0}[
-        a.method
-    ]
+    candidates = {
+        "matc": 2,
+        "v8a": 2,
+        "text": 0,
+        "recal": 1,
+        "raw2": 2,
+        "answer": 2,
+        "dense": 0,
+    }[a.method]
     for task_index, t in enumerate(tasks):
         files = source[t]["files"]
         size += sum(
@@ -398,8 +446,13 @@ def plan(a):
     k = len(tasks)
     work = {
         "train": steps * a.batch * a.group,
-        "calibration": k * (1 + int(candidates > 0)) * a.cal * a.group,
-        "extra_trials": k * candidates * a.h * a.batch * a.group,
+        "calibration": k
+        * (1 + int(candidates > 0 and a.method != "v8a"))
+        * a.cal
+        * a.group,
+        "extra_trials": 0
+        if a.method == "v8a"
+        else k * candidates * a.h * a.batch * a.group,
         "gate": gate,
         "history": (k - int(a.short_mrcl)) * a.history,
         "evaluation": evaluations,
@@ -489,7 +542,11 @@ def plan(a):
     print(
         f"engine={a.engine} bucket={a.bucket} lr={a.lr:g} reward={a.reward} H={a.h} full test={not a.eval_limit}"
     )
-    if a.rtx96:
+    if a.method == "v8a":
+        print(
+            f"V8-A: {steps} retained steps. Full Text GSPO, Vision-only gate. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions."
+        )
+    elif a.rtx96:
         print(
             f"Reduced budget: {steps} steps. Fast fit={a.fast_fit}. Kernel={a.fit_kernel}. KV {a.kv_gib} GiB/GPU, backward cap {a.micro_tokens} padded positions, test penalty {a.eval_repetition_penalty}"
         )
@@ -575,6 +632,16 @@ def main():
     from scripts.v7.train import train
 
     parallel.init(a)
+    if a.method == "v8a":
+        if parallel.world() != 2:
+            raise SystemExit("Use scripts/mrcl_v8a.sh with two visible GPUs")
+        if a.command == "speed":
+            if any(
+                (a.output_dir / name).exists()
+                for name in ("config.json", "last.pt", "events.jsonl", "report.json")
+            ):
+                raise SystemExit("Use a fresh V8-A benchmark directory")
+            a.output_dir.mkdir(parents=True, exist_ok=True)
     if a.download and not parallel.rank():
         prepare(a)
     parallel.barrier()

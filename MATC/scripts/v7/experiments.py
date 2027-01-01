@@ -65,6 +65,10 @@ def read(path):
 
 def source(opts):
     cfg = read(opts.run / "config.json")
+    if cfg["method"] == "v8a":
+        raise ValueError(
+            "V7 ticket diagnostics cannot restore a full-Text V8-A checkpoint"
+        )
     result = read(opts.run / "results.json")
     a = argparse.Namespace(**cfg)
     a.data_dir = opts.data_dir or Path(cfg["data_dir"])
