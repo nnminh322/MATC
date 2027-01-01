@@ -1,4 +1,4 @@
-# Kịch bản trình bày Paper MATC (Modality-Aware Ticket Calibration)
+# MATC (Modality-Aware Ticket Calibration)
 
 [Hướng dẫn chạy từ A đến Z](guide/run_guide.md)
 
