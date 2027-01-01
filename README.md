@@ -1,287 +1,148 @@
-# MATC · Hướng dẫn chạy từ A đến Z
+# Kịch bản trình bày Paper MATC (Modality-Aware Ticket Calibration)
 
-## V8-A · Full Text và MATC trên Vision
+[Hướng dẫn chạy từ A đến Z](guide/run_guide.md)
 
-[Xem benchmark hai GPU, cấu hình GSPO, bộ nhớ và hướng dẫn chạy V8-A](MATC/README.md#v8a). Các lệnh V7 bên dưới vẫn dùng ticket cho cả Text và Vision.
+---
 
-## Benchmark riêng trên hai GPU
+## 1. Bối cảnh & Research Gap: Bất đối xứng trong Continual VLM RLVR
 
-[Kiểm tra gradient và bước AdamW trên cả năm task](MATC/README.md#kernel-bench) trước khi chọn cấu hình train. Chạy từ thư mục có `run.py`. Lệnh này dừng sau khi ghi báo cáo.
+Trong Continual Learning (CL) không lưu dữ liệu cũ (*replay-free*) cho VLM dưới RLVR, một thực hành rất phổ biến là **đóng băng (freeze) toàn bộ ViT** và chỉ huấn luyện LLM, bởi vì mở ViT theo cách thông thường có thể gây quên (*catastrophic forgetting*) nặng hơn so với chỉ cập nhật LLM.
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_kernel_bench.sh
-```
+Tuy nhiên, dù phần Vision đã được pretrain và align tốt với ngôn ngữ, khi gặp task mới chứa những **chi tiết thị giác đặc trưng cục bộ** mà ViT gốc phân biệt chưa tốt (như ký hiệu hình học tinh vi, chữ nhỏ trong ảnh, đặc trưng ảnh y khoa hay thuộc tính tổ hợp mới), việc đóng băng ViT có thể tạo ra một **trần thích nghi cứng**. Chẳng hạn, nếu ViT mã hóa hai ký hiệu khác nhau thành cùng một biểu diễn ảnh thì dù có mở toàn bộ LLM, với cùng một câu hỏi, LLM cũng không có cách nào phân biệt được hai ký hiệu đó.
 
-## Giới hạn 15 giờ cho một hàng MATC
+Đi sâu vào bài toán này thì có một nghịch lý rất thú vị.
+* **Nhánh Vision cần chọn lọc tham số khắt khe nhất:** Một bức ảnh chứa mật độ thông tin rất dày đặc (đồng thời vật thể, chữ viết, màu sắc, hình học, bố cục không gian), và ViT vốn **đã được pretrain tương đối tốt** để mã hóa toàn bộ thông tin đó *độc lập với câu hỏi* thành biểu diễn dùng chung cho mọi task. Trong khi đó, câu hỏi ở task mới chỉ giám sát một lát cắt rất nhỏ. Vì phần lớn năng lực thị giác nền đã tốt sẵn và được chia sẻ chung, mọi cập nhật thiếu chọn lọc rất dễ làm xê dịch các chiều biểu diễn không được hỏi tới ($\Pi_\perp$), phá vỡ kiến thức nền đã pretrain và gây quên dây chuyền sang toàn bộ các task cũ. Chính vì vậy, nhánh Vision đòi hỏi sự **chọn lọc thông tin và tham số cực kỳ khắt khe** (chỉ tinh chỉnh đúng lát cắt cục bộ đang thiếu).
+* **Nhưng nhánh Vision lại nhận tín hiệu học kém tin cậy nhất:** Trong RLVR, toàn bộ chuỗi suy luận (CoT) và phần thưởng đều nằm ở đầu Text, kéo theo hai tầng suy biến của tín hiệu trước khi chạm tới ViT:
+  1. *Lan truyền ngược xa và suy hao tín hiệu:* Để quay về ViT, gradient phải truyền ngược qua các tầng giải mã của LLM và khối chiếu (projector). Đến được ViT thì gradient có thể đã rất nhỏ, lệch thang đo và nhiễu hơn so với gradient ở các trọng số nằm sát đầu ra Text.
+  2. *Bất đối xứng thông tin ở cấp token:* Trong một chuỗi CoT dài hàng trăm token, có khi **chỉ một số ít text token thực sự truy cập vào không gian biểu diễn ảnh** (tại những bước đọc hình, đọc chữ hay đối chiếu chi tiết thị giác). Phần lớn các token còn lại là lập luận ngôn ngữ hoặc biến đổi ký hiệu thuần văn bản. Nếu cộng dồn gradient từ hàng trăm token ít phụ thuộc vào ảnh, phần nhiễu từ các token này có thể **pha loãng tín hiệu thật** từ đúng vài token đọc ảnh, kéo tụt tỷ số tín hiệu trên nhiễu (SNR).
+* **Hệ quả dưới bộ tối ưu Adam:** Khi tỷ số tín hiệu trên nhiễu (SNR $\rho$) rất thấp, gradient trung bình có thể gần bằng $0$, nhưng sau khi Adam chuẩn hóa, bước nhảy ở từng batch vẫn có thể lớn. Thành ra mô hình có thể **học mới chẳng được bao nhiêu nhưng lại đẩy trôi biểu diễn ảnh cũ** — tệ hơn cả việc đóng băng ViT.
+* **Điểm mù ở đầu task mới:** Gradient ở đầu task còn bị lọc qua cách đọc ảnh *cũ* của LLM. Do đó, các kênh đang giữ đặc trưng của task cũ (không bị hỏi tới) lẫn các kênh tiềm ẩn cần cho task mới (nhưng LLM chưa biết chú ý tới) đều có thể cho gradient gần bằng $0$. Nếu chỉ rollout một lượt ở đầu task để chọn ticket thì rất dễ bỏ sót cả **kênh cần học** lẫn **kênh cần bảo vệ**.
 
-Chạy từ thư mục có `run.py` trên server Linux đã cài vLLM.
+---
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/mrcl_15h.sh turbo
-```
+## 2. Phương pháp đề xuất — MATC (Modality-Aware Ticket Calibration)
 
-[Chế độ turbo](MATC/README.md#mrcl-15h) đo rollout và đối chiếu gradient trên 5 task trước khi chốt số bước. Nếu tiếp tục run cũ, giữ `auto` hoặc bỏ đối số cho lịch cố định 224 bước. Tính đủ năm accuracy, MFT, MFN và MTA nếu hoàn tất. Thời hạn không tự gia hạn khi resume. Kết quả dùng ngân sách thấp hơn CPO 4B, có thể chưa hoàn tất trong 15 giờ.
+Nếu LLM chưa biết cách đọc những gì ViT đã nhìn thấy thì cứ để LLM học trước. Trong 15% số bước đầu mỗi task, ta khóa ViT và train toàn bộ LLM trên cả ảnh lẫn câu hỏi. Đây là các bước train thật của task.
 
-## Chạy riêng MATC trên 2 × RTX PRO 6000 96 GB
+Đến đây mới có ba việc cần giải quyết. **Mở kênh nào của ViT thì có lợi cho task mới? Mở những kênh đó dễ làm quên cái gì? Và nếu cứ tiếp tục train LLM thì liệu có đạt được mức cải thiện tương tự hay không?**
 
-[Hướng dẫn cấu hình 1.900 bước, đo GPU và đọc bảng](MATC/README.md#rtx96). Sau khi cài môi trường vLLM, chạy từ thư mục có `run.py`.
+### 2.1. Đóng góp 1 — Từ rollout, xác định kênh nào của ViT đáng cập nhật
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS=matc SEEDS=42 bash scripts/mrcl_rtx.sh train --rtx96
-```
+Ta muốn chọn đúng một số ít tham số của ViT để tinh chỉnh. Khó ở chỗ sau mỗi rollout, ta chỉ có điểm của cả câu trả lời. Từ một con số đó, làm sao lần ngược về đúng hàng trong ma trận MLP của ViT?
 
-Kết quả ở `runs/mrcl-rtx96-2gpu/table-s42.md`. Vẫn chấm đủ năm task và ba metric tổng hợp. Lịch 300/400 bước giảm ngân sách so với 300/600 của CPO 4B. Lệnh không có `--rtx96` giữ lịch 2.700 bước.
+**Đầu tiên, rollout trên model vừa học xong 15% số bước đầu.** Với mỗi ảnh và câu hỏi trong tập calibration, ta cho model sinh $G=8$ câu trả lời. Câu thứ $s$ nhận reward $r_s$. So với các câu còn lại của cùng câu hỏi, nó tốt hơn hay kém hơn bao nhiêu?
 
-## Đo tốc độ MRCL trên RTX PRO 6000
+$$
+A_s=\frac{r_s-\bar r}{\operatorname{sd}(r)+10^{-4}}
+$$
 
-[Hướng dẫn vLLM cho một hoặc hai GPU](MATC/README.md#mrcl-rtx) có lệnh cài riêng, đo cả bước học trên 5 task, chạy bảng và phương án HF dự phòng. Đây là backend thử nghiệm cho Qwen3-VL-4B. Chưa đo trên phần cứng 96 GB. Sau khi cài, chạy từ thư mục chứa `run.py`.
+Trong cùng một câu, tất cả token đều nhận chung advantage $A_s$. Nhưng mức độ cần nhìn ảnh ở từng token lại rất khác nhau.
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1 GPUS=2 bash scripts/mrcl_rtx.sh speed
-CUDA_VISIBLE_DEVICES=0,1 GPUS=2 METHODS="matc text raw2" bash scripts/mrcl_rtx.sh train
-```
+**Đến token nào thì LLM còn cần nhìn ảnh?** Quay lại hình overview, để đọc được góc B là $70^\circ$, góc C là $30^\circ$, LLM phải nhìn vào hình. Nhưng một khi đã viết ra cả hai số rồi thì đến bước cộng, LLM có thể chỉ cần đọc lại phần text vừa sinh.
 
-Đổi thành `CUDA_VISIBLE_DEVICES=0 GPUS=1` khi dùng một GPU. Bỏ `METHODS` để chạy đủ sáu hàng. Giữ 32 prompt × 8 rollout mỗi bước toàn cụm, trần 2.048 token, lịch 300/600 bước và test đầy đủ.
+Ta giữ nguyên câu hỏi và phần trả lời đã sinh trước token đang xét. Chấm lại chính token đó với biểu diễn ảnh thật $Z$, rồi chạy thêm một lượt forward sau khi thay các vector ảnh bằng vector trung bình theo không gian $\bar Z$. Xác suất sinh token thay đổi càng nhiều thì ta càng có cơ sở cho rằng LLM vẫn đang dựa vào chi tiết ảnh ở vị trí này.
 
-## MRCL · chạy lại checkpoint 3B và lập bảng Qwen3-VL-4B
+$$
+\delta_{sk}=\left|\log p_{sk}(Z)-\log p_{sk}(\bar Z)\right|
+$$
 
-Chạy từ thư mục `MATC/` có `run.py`. Server dùng repo cũ có thể cập nhật ngay tại đây. Nếu cài mới, làm mục 1–2 bên dưới trước.
+Ở đây $s$ là câu trả lời, $k$ là vị trí trong câu. Có câu đọc góc B trước, có câu đọc góc C trước. Thậm chí cùng một con số, lần đầu LLM phải nhìn ảnh để đọc, lần sau chỉ việc chép lại. Vì vậy **mỗi vị trí trong mỗi câu có một độ nhạy riêng**.
 
-```bash
-git pull --ff-only origin main
-source .venv-v7/bin/activate
-python -m pip install -r requirements-v7.txt
-RUN=/data/matc/runs/mrcl-3b-matc-fast-s42
-ls "$RUN"/{config.json,results.json,ticket-0{1..5}.pt}
-```
+Ta dùng trọng số mềm. Gọi $T_s$ là độ dài câu thứ $s$, $N=\sum_s T_s$ là tổng số token trong nhóm 8 câu. Đặt $d_{sk}=\min(\delta_{sk},5)$ để chặn ảnh hưởng của những giá trị quá lớn rồi chuẩn hóa trên cả nhóm.
 
-**Chẩn đoán trước.** Lệnh đầu chỉ đánh giá lại T0–T5, so 256 với 1.024 token, ảnh đúng với ảnh tráo và prompt trả lời ngắn. Lệnh sau khôi phục đến trước Puzzle, chạy lại chặng Text của riêng Puzzle và theo dõi cả các ứng viên Vision bị loại.
+$$
+w_{sk}^{\mathrm{raw}}=1,\qquad
+ w_{sk}^{\mathrm{vis}}=\frac{N d_{sk}}{10^{-8}+\sum_{s',k'}d_{s'k'}}
+$$
 
-```bash
-python run.py audit "$RUN" --caps 256 1024 --modes original shuffle short
-python run.py branch "$RUN" --task Puzzle --horizons 4 8 16 32
-```
+Ta vẫn giữ cách chấm đều trên mọi token (raw) vì sau khi làm phẳng ảnh, một số thông tin thị giác có thể vẫn còn.
 
-Xem `$RUN-audit/audit.md` và `$RUN-branch-4/branches.md`, trong đó `$RUN` là đường dẫn đã đặt. Các file log ZIP không chứa trọng số. Cần thư mục checkpoint trên server. [Hướng dẫn chi tiết cho từng phép đo](MATC/README.md#mrcl-replay).
+**Từ token nhạy với ảnh, lần ngược về kênh nào của ViT?** Xét một lớp MLP trong ViT. Hàng thứ $i$ của $W_{\rm in}$ cùng bias quyết định kênh đó kích hoạt mạnh đến đâu. Cột thứ $i$ của $W_{\rm out}$ quyết định nó ghi gì trở lại biểu diễn ảnh. Ta gom cả ba thành một kênh.
 
-**Một lệnh cho bảng đầy đủ** trên một GPU. Script tải dữ liệu, chạy tuần tự MATC và năm đối chứng, tự tiếp tục từng run khi gọi lại cùng lệnh. Nên dùng tmux. Đọc dự toán RAM và SSD cho hàng dense trước khi khởi chạy.
+$$
+v_i=\big(W_{\rm in}[i,:],\,b_{{\rm in},i},\,W_{\rm out}[:,i]\big)
+$$
 
-```bash
-CUDA_VISIBLE_DEVICES=0 GPUS=1 SEEDS=42 bash scripts/mrcl_full.sh
-```
+Bây giờ xét riêng kênh $i$. Dù câu trả lời dài hay ngắn, đọc góc nào trước, ta đều tính được thay đổi kênh này ảnh hưởng thế nào đến xác suất sinh từng token. Đó là lý do ta gộp được tín hiệu từ cả 8 câu dù các token nhạy với ảnh nằm ở những vị trí khác nhau.
 
-Để chạy MATC trước rồi bổ sung các hàng khác, dùng `METHODS=matc bash scripts/mrcl_full.sh`. Để chia cùng batch trên tám GPU của một máy, dùng `CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 GPUS=8 OUT=runs/mrcl-8gpu bash scripts/mrcl_full.sh`. Cần cùng số GPU khi resume. Giữ cùng `OUT` và cấu hình khi bổ sung hàng. Không dùng chung thư mục giữa các cấu hình khác nhau.
+$$
+g_i^q=-\frac1G\sum_{s=1}^G\frac{A_s}{T_s}
+ \sum_{k=1}^{T_s}w_{sk}^q\nabla_{v_i}\log p_{sk}(Z)
+$$
 
-- Mặc định dùng Qwen3-VL-4B-Instruct, 300 bước cho MedBookVQA và 600 bước cho mỗi task sau, 32 prompt × 8 rollout mỗi bước, LR 5e-6, tối đa 2.048 token sinh. Test đủ 6.258 prompt ở mỗi mốc với prompt và evaluator MRCL. Mô hình 4B phải bắt đầu từ trọng số gốc. Ticket 3B chỉ dùng được với đúng backbone 3B.
-- `runs/mrcl-full-q3-4b/matc-s42/live.md` cập nhật sau từng task. `table-s42.md` ở thư mục cha cập nhật sau từng hàng hoàn tất. `table.md` tổng hợp sau mỗi seed. Điểm công bố của CPO nằm riêng. Chỉ các hàng tự chạy cùng giao thức tham gia so thắng/thua.
-- Hàng `dense` mở cả LLM, ViT và merger, dùng nhiều RAM hệ thống và SSD. Với máy chưa đủ tài nguyên, chọn `METHODS="matc text recal raw2 answer"`. [Cấu hình, tài nguyên và khác biệt so với CPO](MATC/README.md#mrcl-full).
+Giữ cố định advantage và trọng số token rồi backward trên ảnh thật, qua LLM và projector về ViT. Với $q=\mathrm{raw}$ ta chấm đều, với $q=\mathrm{vis}$ ta nhấn mạnh các token nhạy với ảnh. **Đến đây ta mới có hai gradient để chấm kênh. ViT vẫn chưa đổi trọng số.**
 
+**Một kênh có gradient lớn trên nhóm ảnh này thì sang nhóm ảnh khác có còn giúp được không?** Ta chia tập ảnh calibration thành hai nửa $A,B$. Trên $A$, dùng gradient thông thường để ước lượng bước nhảy Adam của kênh $i$. Đem bước nhảy đó sang $B$ để chấm mức giảm loss dự kiến. Đổi vai hai nửa rồi lấy trung bình.
 
-MATC chọn các kênh MLP để cập nhật khi học liên tục trên mô hình Vision–Language. Mỗi task bắt đầu bằng việc học Text. Sau đó MATC thử các ticket Vision và chỉ giữ nhánh vượt qua phép so với tiếp tục học Text trên một tập ảnh riêng.
+$$
+S_i^q=-\frac{
+ \langle\bar g^q_{i,A},\bar u_{i,B}\rangle+
+ \langle\bar g^q_{i,B},\bar u_{i,A}\rangle}{2c_i}
+$$
 
-**Lượt đầu trên một GPU 96 GB** nên chạy Geometry3K để kiểm tra cài đặt, sau đó chạy `icml7` với Qwen2.5-VL-7B-Instruct và `fast`. Mục 1–5 là đường chạy chính. Mục 6–8 hướng dẫn tiếp tục sau khi ngắt, đọc bảng kết quả và lập lịch dài.
+$\bar u$ là bước nhảy dự kiến trung bình, $\bar g$ là gradient trung bình và $c_i$ là số tham số của kênh. Điểm mấu chốt là **cùng một bước nhảy, ta chấm hai lần**. Kênh nào giúp nhiều ở đúng những vị trí nhạy với ảnh có thể được đẩy lên trong bảng xếp hạng vis.
 
-[Script chính](MATC/run.py) · [Cấu hình và giao thức V7](MATC/README.md) · [Phiên bản dữ liệu](MATC/scripts/v7/icml7.json) · [Bài ICML 2026](https://proceedings.mlr.press/v306/lai26h.html)
+### 2.2. Đóng góp 2 — Chọn ticket sao cho ít ảnh hưởng đến kiến thức cũ
 
-## Chạy chẩn đoán hai research gap
+Giờ ta đã ước lượng được mở kênh nào thì có lợi cho task mới. Nhưng nếu một kênh đang giữ đặc trưng quan trọng của task cũ, làm sao biết được khi trong tay đã hết ảnh và câu hỏi cũ?
 
-Sau khi cài môi trường ở mục 1–2, chạy thử GQA → Geometry3K với một GPU. Nếu server đã có repo, cập nhật bằng `git pull --ff-only origin main` trên nhánh `main` rồi vào thư mục chứa `run.py`.
+**Trước khi bỏ dữ liệu của mỗi task**, ta lưu lại hai đại lượng trên Vision.
 
-```bash
-python run.py plan --benchmark p1 --backbone 3b --profile fast --diagnostics
-python run.py train --download --benchmark p1 --backbone 3b --profile fast --method matc --seed 42 --diagnostics
-python run.py report runs/p1-3b-matc-fast-s42-diag
-```
+* $\Omega^\pi_{ij}$ đo độ nhạy của các câu trả lời cũ với tham số $j$ trong kênh $i$, ước lượng từ bình phương gradient log-xác suất của cả câu. Nếu các câu hỏi trước đây ít khi hỏi tới một chi tiết thì đại lượng này có thể rất nhỏ.
+* $\Omega^Z_i$ đo trực tiếp việc thay đổi kênh $i$ có thể làm dịch chuyển biểu diễn ảnh đã chuẩn hóa bao nhiêu. Ta ước lượng độ nhạy Jacobian bằng phép chiếu ngẫu nhiên Rademacher, chỉ lưu một số cho mỗi kênh. Ngay từ task đầu, ta đã có thể đo đại lượng này trên model pretrained với ảnh train của task đầu tiên.
 
-Để so sánh ba phương pháp trên cả bảy task, chạy tuần tự sau khi đã tải dữ liệu ở mục 4. Có thể dùng bước này thay cho các lượt không bật đo ở mục 5.
+Một kênh rất nhạy nhưng bước nhảy dự kiến rất nhỏ thì ảnh hưởng cũng có thể nhỏ. Vì vậy ta nhân từng độ nhạy với trung bình bình phương bước nhảy dự kiến rồi mới cộng lại.
 
-```bash
-for method in text recal matc; do
-  python run.py train --benchmark icml7 --backbone 7b --profile fast \
-    --method "$method" --seed 42 --diagnostics || break
-  python run.py report "runs/icml7-7b-$method-fast-s42-diag"
-done
-```
+$$
+C_i=\frac{1}{2c_i}\sum_{j=1}^{c_i}
+  (\Omega^\pi_{ij}+\Omega^Z_i)\,\overline{u_{ij}^2}
+$$
 
-- **Gap 1 · Modality mismatch.** Xem `D_z` trên ảnh cũ cùng mức đổi điểm từng task. So `text`, `recal` và `matc` ở mức Learn tương đương. Hai cột `pi alone` và `z alone` cho biết từng nguồn lịch sử làm thay đổi đề cử ra sao khi xếp lại cùng các kênh.
-- **Gap 2 · Rollout calibration blind spot.** Đọc `0/G`, `mixed` và `D_img` trước và sau Text-First. Khi không mở Vision, kiểm tra lần lượt tương phản đáp án, tỷ lệ trọng số thực sự đổi trong BF16 và chênh lệch điểm của từng ứng viên trên `gate` và `audit`.
-- `--diagnostics` mặc định tắt. Thư mục mặc định khi bật có đuôi `-diag`. Dùng lại đúng cờ và cấu hình khi thêm `--resume`. `--diag-images 16` tự bật đo và giới hạn mỗi nhóm ở 16 ảnh. Chọn `--output-dir` mới khi đổi giới hạn.
-- `run.py report` chạy trên CPU, đọc các task đã hoàn tất từ `results.json`. Trong khi chạy, xem sự kiện `text_probe`, `trial_audit` và `diagnostics` trong `events.jsonl`. [Cách tính, chi phí và giới hạn](MATC/README.md#diagnostics) giúp phân biệt phép đo nhanh với các thí nghiệm đầy đủ trong [proposal V7](proposal_v7.md).
+**Vậy cuối cùng lấy những hàng nào?** Chuẩn hóa riêng Gain và Cost theo trung vị các giá trị dương. Chỉ xét các kênh có Gain dương rồi xếp hạng theo
 
-## 1. Chuẩn bị server và clone
+$$
+H_i^q=\widetilde S_i^q-\widetilde C_i,\qquad S_i^q>0
+$$
 
-Dùng Bash trên Linux, Git, curl, Python 3.11 hoặc 3.12 có `venv` và một GPU NVIDIA hỗ trợ BF16. Ví dụ dưới đây dùng Python 3.11. Với 7B nên dự trù 96–128 GB RAM hệ thống và khoảng 150 GB SSD trống cho dữ liệu, model và một lượt chạy. Nếu giữ cả ba lượt để so sánh, nên có khoảng 220 GB trống.
+Trong từng layer ta lấy từ trên xuống cho đến khi hết hạn mức. Trên backbone 4B, tổng ngân sách cho mỗi ticket vào khoảng 14,46 triệu tham số MLP của ViT. Ta có tối đa hai ticket khác nhau, một từ raw, một từ vis.
 
-```bash
-git clone https://github.com/nnminh322/MATC.git matc-v7
-cd matc-v7/MATC
-git rev-parse HEAD
-python3.11 --version
-curl --version
-nvidia-smi
-df -h .
-free -h
-```
+### 2.3. Đóng góp 3 — Quyết định có đáng mở Vision hay không
 
-**Các lệnh tiếp theo chạy ở `matc-v7/MATC/`, nơi có `run.py`.** Nếu đã clone, vào thư mục gốc repo, chạy `git pull --ff-only origin main` trên nhánh `main` rồi `cd MATC`. Ghi lại mã commit để đối chiếu các lượt chạy.
+Giả sử sau 4 bước train chung, độ chính xác tăng 2 điểm phần trăm. Nhưng nếu chỉ train tiếp LLM cũng tăng được 2 điểm thì mở ViT để làm gì?
 
-## 2. Cài môi trường V7 và kiểm tra GPU
+**Cho các nhánh xuất phát từ cùng checkpoint**, cùng trạng thái Adam của LLM và cùng 4 batch đã rollout sẵn. Một nhánh tiếp tục train Full Text. Mỗi ticket được đề xuất có một nhánh train toàn bộ LLM cùng ticket đó. Tất cả đều dùng loss GSPO thông thường.
 
-Tạo môi trường riêng cho Qwen2.5-VL. Ví dụ dùng [bộ wheel PyTorch CUDA 12.8](https://pytorch.org/get-started/previous-versions/). Nếu server có nhiều GPU, thay số `0` bằng ID GPU muốn sử dụng.
+Sau 4 bước, cho từng nhánh sinh câu trả lời mới trên cùng tập ảnh giữ riêng. Với ảnh $b$, gọi $d_b$ là điểm trung bình của nhánh mở ticket trừ điểm của nhánh Full Text. Ta muốn biết lợi thế này có lặp lại trên nhiều ảnh hay chỉ đến từ một vài ảnh.
 
-```bash
-python3.11 -m venv .venv-v7
-source .venv-v7/bin/activate
-export CUDA_VISIBLE_DEVICES=0
-python -m pip install --upgrade pip
-python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -r requirements-v7.txt pytest
-python -m pip check
-python - <<'PY'
-import torch
-assert torch.cuda.is_available(), "PyTorch chưa nhận GPU CUDA"
-assert torch.cuda.is_bf16_supported(), "GPU chưa hỗ trợ BF16"
-free, total = torch.cuda.mem_get_info()
-print(torch.cuda.get_device_name(0), f"{free/2**30:.1f}/{total/2**30:.1f} GiB VRAM trống")
-PY
-python -m pytest -q tests/test_v7.py
-python run.py train --help
-```
-
-Bộ kiểm tra V7 dùng mô hình thu nhỏ và dữ liệu giả lập, chạy được trên CPU. Lệnh `train` kiểm tra VRAM trống trước khi nạp model, tối thiểu 42 GiB cho 3B và 76 GiB cho 7B. Đỉnh sử dụng thực tế còn phụ thuộc độ dài prompt, ảnh và câu trả lời.
-
-## 3. Chạy thử một task
-
-Lệnh sau tải khoảng 54 MB dữ liệu Geometry3K. Lần đầu chạy, Transformers còn tải trọng số 7B vào cache Hugging Face. Nếu đã có model, thêm `--model-path /models/Qwen2.5-VL-7B-Instruct` vào lệnh train và dùng cùng đường dẫn cho các lần chạy tiếp.
+$$
+E=\tfrac14\sum_{\beta\in\{1/4,1/2,3/4,1\}}
+                      \prod_{b=1}^{n}(1+\beta d_b)
+$$
 
-```bash
-python run.py train --download --benchmark geometry3k --backbone 7b --profile smoke --seed 42
-python -m json.tool runs/geometry3k-7b-matc-smoke-s42/results.json
-```
+Ảnh nào hai nhánh hòa nhau thì thừa số bằng 1. Ảnh nào mở Vision có lợi thì thừa số lớn hơn 1, thua thì nhỏ hơn 1. Với $M$ ticket khác nhau, điều kiện để qua gate là $E\ge M/0.05$ và mức tăng trung bình trên 0,5 điểm phần trăm. Trong số các ticket qua gate và cách mức tăng tốt nhất tối đa 0,5 điểm, ta ưu tiên ticket có tổng Cost thấp nhất.
 
-Khi hoàn tất, `results.json` có hai hàng `accuracy`, trước và sau task, cùng trường `percent`. `smoke` chỉ dùng bốn ảnh để xác nhận nên cổng không thể mở Vision. Nếu các rollout nhận cùng điểm đáp án, có thể không có ticket nào được cập nhật. Dùng `fast` để kiểm tra hiệu quả học.
+**Chọn xong thì train thế nào?** Giữ luôn trọng số và trạng thái optimizer sau 4 bước của nhánh được chọn. Đưa ảnh calibration và gate trở lại tập train. Toàn bộ LLM tiếp tục học. Ở ViT, optimizer chỉ cập nhật đúng các hàng, bias và cột thuộc ticket đã qua gate. Các kênh còn lại vẫn chạy forward nhưng bị khóa khi cập nhật. Nếu không ticket nào qua gate thì ViT đóng băng đến hết task. Sang task mới ta chọn lại.
 
-## 4. Tải và kiểm tra bảy task
+Gate chỉ thấy lợi ích sau 4 bước.
 
-Chuỗi chính là **ScienceQA → TextVQA → VizWiz → GQA → Geometry3K → PathVQA → Super-CLEVR**. Bản [công khai của đồng tác giả](https://huggingface.co/zhhxte) có 171.098 dòng train và 31.876 dòng test trước lọc, tổng dung lượng tải khoảng 35,66 GB. Dữ liệu nằm trong `data/icml7/` và được dùng lại giữa các phương pháp.
+---
 
-```bash
-python run.py data --benchmark icml7 --workers 3
-python run.py check --benchmark icml7 --profile main
-python run.py plan --benchmark icml7 --backbone 7b --profile fast --local
-```
+## 3. Chốt lại 3 đóng góp cốt lõi của paper
 
-- Nếu tải bị ngắt, chạy lại lệnh `data`. Script kiểm tra mã băm từng shard, dùng lại phần đã xong và nối tiếp tệp `.part` khi nguồn cho phép.
-- `check` giải mã ảnh, kiểm tra hash và báo số dòng train bị loại do trùng byte ảnh. `plan --local` tính lịch theo tập học sau khi tách riêng ảnh cho calibration và cổng xác nhận.
-- Muốn lưu dữ liệu trên ổ khác, thêm cùng một `--data-dir /ssd/matc-data` cho `data`, `check`, `plan --local` và `train`. Có thể tải trước trên máy CPU có `curl`, `pyarrow` và `Pillow`.
-- Muốn thử hai task trước, dùng `--benchmark p1` cho GQA → Geometry3K hoặc `--benchmark p2` cho PathVQA → Super-CLEVR. `--benchmark mrcl` là chuỗi bổ sung riêng. Dùng cùng benchmark khi tải và chạy. Cờ `--download` trên `train` sẽ chuẩn bị phần còn thiếu.
+1. Từ những token nhạy với ảnh trong từng rollout, lần ngược về các kênh ViT có khả năng giúp học task mới trên nhiều ảnh.
+2. Dùng độ nhạy của câu trả lời cũ và của chính biểu diễn ảnh để chọn ticket khi không còn dữ liệu cũ.
+3. Đo xem mở ticket đó giúp thêm được bao nhiêu so với dùng cùng số bước để train tiếp toàn bộ LLM.
 
-## 5. Chạy MATC và hai đối chứng
+## 4. Thực nghiệm — [MRCL trên Qwen3-VL-4B (%)](https://github.com/MaolinLuo/CPO/blob/3f1b69fe3dc1610b29c4413cca39813384a07f9c/assets/qwen3-vl-4b-mrcl.png)
 
-Lệnh dưới đây chạy **một lượt MATC**. Có thể thêm `--download` nếu muốn gộp luôn bước tải.
-
-```bash
-python run.py train --benchmark icml7 --backbone 7b --method matc --profile fast --seed 42
-```
-
-Để lập bảng so sánh, chạy tiếp hai đối chứng trên cùng GPU, giữ nguyên seed, backbone và profile. Mỗi phương pháp bắt đầu từ cùng model gốc và ghi kết quả vào thư mục riêng.
-
-```bash
-for method in text recal; do
-  python run.py train --benchmark icml7 --backbone 7b --method "$method" --profile fast --seed 42 || break
-done
-```
-
-| Phương pháp | Câu hỏi kiểm chứng |
-|---|---|
-| `text` | Học được bao nhiêu nếu chỉ cập nhật Text? |
-| `recal` | Khi đã học Text, chỉ dùng Gain và Cost để đề cử Vision có đủ không? |
-| `matc` | Thêm đề cử theo độ nhạy của token với ảnh có cải thiện học mới và giữ kiến thức cũ không? |
-
-Nếu cần tiết kiệm thời gian, đổi `--backbone 7b` thành `--backbone 3b` nhất quán cho các lượt so sánh và thay `7b` bằng `3b` trong đường dẫn bên dưới. Mỗi cấu hình mới có thể đặt tên riêng bằng `--output-dir runs/ten-luot`.
-
-## 6. Theo dõi qua SSH và chạy tiếp
-
-Với phiên SSH dài, có thể mở `tmux new -s matc` trước khi chạy train. Trong shell mới, vào thư mục chứa `run.py`, kích hoạt lại môi trường và đặt GPU. Nhấn `Ctrl+B` rồi `D` để tách phiên. Dùng `tmux attach -t matc` để quay lại.
-
-Trong terminal thứ hai, từ thư mục chứa `run.py`, xem log sau khi runner đã nạp model và bắt đầu ghi sự kiện.
-
-```bash
-tail -f runs/icml7-7b-matc-fast-s42/events.jsonl
-```
-
-Theo dõi `effective_tok_s`, `peak_allocated_gib`, `peak_reserved_gib` và số câu bị cắt `truncated`. Khi tiến trình **đã dừng**, giữ lại thư mục chạy, kích hoạt lại môi trường và thêm `--resume` vào đúng lệnh ban đầu.
-
-```bash
-source .venv-v7/bin/activate
-export CUDA_VISIBLE_DEVICES=0
-python run.py train --benchmark icml7 --backbone 7b --method matc --profile fast --seed 42 --resume
-```
-
-Runner lưu tiến độ sau quyết định mở Vision, mỗi 32 bước của chặng sau và khi kết thúc chặng. Nếu ngắt trước khi chọn xong, phần đầu task sẽ chạy lại. Giữ cả `last.pt`, `ticket-*.pt`, `progress.pt` nếu có và `config.json`. Khi chưa có `config.json`, chạy lại lệnh ban đầu không kèm `--resume`.
-
-## 7. Đọc kết quả và in bảng so sánh
-
-`results.json` cập nhật sau mỗi task. Trường `accuracy` của ICML7 hoàn chỉnh có tám hàng và bảy cột. Hàng đầu là điểm ban đầu, bảy hàng sau là điểm sau từng task. Cột theo thứ tự `tasks`. Đoạn sau cũng chạy được khi mới hoàn thành một phương pháp.
-
-```bash
-python - <<'PY'
-import json
-from pathlib import Path
-
-print("Method    AvgAcc      FM   Learn  Forget   ViT mở")
-for method in ("text", "recal", "matc"):
-    path = Path(f"runs/icml7-7b-{method}-fast-s42/results.json")
-    if not path.exists():
-        print(method, "chưa có kết quả")
-        continue
-    r = json.loads(path.read_text())
-    if "percent" not in r:
-        print(method, "đã xong", len(r["reports"]), "/", len(r["tasks"]), "task")
-        continue
-    scores = r["percent"]
-    values = [scores[k] for k in ("AvgAcc", "FM", "Learn", "Forget")]
-    opened = sum(t["winner"] != "text" for t in r["reports"])
-    print(f"{method:8}", " ".join(f"{v:7.2f}" for v in values), f"{opened:5}/{len(r['tasks'])}")
-PY
-```
-
-**AvgAcc** là điểm cuối trung bình. **FM** là chênh lệch giữa điểm cuối và điểm tốt nhất kể từ khi học task, càng gần 0 càng tốt. **Learn** đo mức tăng ngay sau khi học. **Forget** đo mức giảm từ lúc vừa học đến cuối chuỗi trên các task cũ, càng thấp càng tốt. Các chênh lệch được tính theo điểm phần trăm.
-
-Đọc thêm `reports[].winner` và `reports[].opened_parameters`. Nếu MATC luôn chọn `text`, lượt đó chưa cho thấy lợi ích của mở Vision. Nếu thấy nhiều `no_answer_contrast`, kiểm tra tỷ lệ trích được đáp án `extracted` và số câu bị cắt trong log.
-
-## 8. Ước lượng và chạy lịch chính
-
-| Một seed cho MATC | Dự toán chưa tính tải dữ liệu và model |
-|---|---:|
-| ICML7 · 3B · fast | 1,8–7,3 giờ |
-| ICML7 · 7B · fast | 5,4–21,7 giờ |
-| ICML7 · 7B · main | 18–73 ngày |
-
-Đây là [ước lượng theo giả định về tốc độ và độ dài câu trả lời](MATC/README.md), chưa đo trên GPU 96 GB. `fast` giữ 64 bước mỗi task và đánh giá tối đa 128 câu mỗi task. `main` dùng lịch theo số câu học còn lại, ít nhất 64 bước và đánh giá toàn bộ test ở mọi mốc.
-
-Đo một lượt rút ngắn trên đúng GPU định dùng. `--from-run` lấy độ dài và tốc độ trung bình thực từ lượt đo. Geometry3K có thể có phân bố độ dài khác các task còn lại.
-
-```bash
-python run.py train --benchmark geometry3k --backbone 7b --profile main \
-  --steps 10 --eval-limit 32 --history 8 --output-dir runs/meter-7b
-python run.py plan --benchmark icml7 --backbone 7b --profile main --local --from-run runs/meter-7b
-```
-
-Khi đã chọn ngân sách, chạy lịch chính bằng lệnh riêng.
-
-```bash
-python run.py train --benchmark icml7 --backbone 7b --method matc --profile main --seed 42
-```
-
-Đây là giao thức V7 với bước lọc trùng ảnh và [bộ chấm riêng](MATC/scripts/v7/policy.py). Chưa xác minh split và verifier trùng hoàn toàn với thí nghiệm công bố. Chỉ so điểm giữa các lượt chạy cùng giao thức. Một seed cho phép kiểm tra ban đầu. Kết luận nghiên cứu cần nhiều seed ghép cặp.
-
-## Xử lý lỗi thường gặp
-
-| Hiện tượng | Cách xử lý |
-|---|---|
-| `python: can't open file 'run.py'` | Kiểm tra `pwd` rồi vào thư mục con `MATC/` trong repo. |
-| `Missing .../full/...` | Chạy `data` đúng benchmark và `--data-dir`. Bản `--sample` chỉ dùng cùng `--profile smoke`. |
-| `CUDA OOM` | Kiểm tra `nvidia-smi`, dừng tiến trình trùng của chính bạn nếu cần. Giảm `--gen-batch 4 --micro-batch 1` và dùng `--resume` nếu đã có cấu hình. Thay đổi batch có thể đổi chuỗi ngẫu nhiên. |
-| `Existing run` hoặc `Incompatible resume settings` | Để tiếp tục, dùng lại cấu hình, checkpoint gốc và đường dẫn output ban đầu. Để thử cấu hình khác, chọn `--output-dir` mới. |
-| Thiếu dung lượng | Kiểm tra cả ổ chứa cache model và ổ chứa `runs/`. Khi ghi checkpoint cần đủ chỗ cho cả bản cũ và bản mới. |
+| Method | MedBook | Navigation | We-Math2 | Puzzle | FinMME | MFT ↑ | MFN ↑ | MTA ↑ |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Zero-shot¹ | 57.39 | 3.31 | 35.38 | 36.00 | 41.60 | – | – | 34.74 |
+| Full SFT | 52.12 | 5.70 | 37.37 | 71.75 | 34.55 | 62.77 | 40.30 | 50.20 |
+| Zero-shot² | 48.73 | 20.77 | 39.06 | 24.75 | 38.95 | – | – | 34.45 |
+| GRPO* | 58.23 | 32.72 | 62.20 | 60.25 | 47.35 | 58.67 | 52.15 | 55.06 |
+| GRPO | 60.61 | 15.26 | 56.21 | 66.50 | 43.70 | 59.34 | 48.46 | 51.85 |
+| Dr.GRPO | 54.84 | 11.03 | 56.03 | 58.75 | 42.85 | 55.29 | 44.70 | 50.07 |
+| GSPO | 58.40 | 43.20 | 48.82 | 83.25 | 46.00 | 70.07 | 55.93 | 61.82 |
+| CPO | 68.93 | 73.71 | 65.66 | 78.50 | 49.80 | 69.73 | 67.32 | 67.69 |
+| Ours | – | – | – | – | – | – | – | – |

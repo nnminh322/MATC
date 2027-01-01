@@ -307,7 +307,7 @@ CUDA_VISIBLE_DEVICES=0,1 GPUS=2 OUT=runs/mrcl-hf-2gpu METHODS="matc text raw2" b
 <a id="mrcl-replay"></a>
 ## MRCL · chẩn đoán checkpoint đã có
 
-Các lệnh dùng thư mục chứa `run.py`, môi trường Python 3.11/3.12 và các gói trong `requirements-v7.txt`. Cài mới theo [README gốc](../README.md). Khi nâng cấp bản cũ, cài lại requirements để có math-verify 0.8.0 và PyYAML.
+Các lệnh dùng thư mục chứa `run.py`, môi trường Python 3.11/3.12 và các gói trong `requirements-v7.txt`. Cài mới theo [hướng dẫn chạy](../guide/run_guide.md). Khi nâng cấp bản cũ, cài lại requirements để có math-verify 0.8.0 và PyYAML.
 
 ```bash
 git pull --ff-only origin main
@@ -435,7 +435,7 @@ Có thể điều chỉnh `--lr`, `--steps` hoặc `--epochs` (chọn một gi�
 
 ## MATC V7 trên một GPU 96 GB
 
-**Lần đầu chạy từ GitHub** · Xem [hướng dẫn A–Z](../README.md) để clone, cài đặt, kiểm tra GPU, chạy ba phương pháp và in bảng kết quả. Phần dưới mô tả chi tiết cấu hình và dữ liệu.
+**Lần đầu chạy từ GitHub** · Xem [hướng dẫn A–Z](../guide/run_guide.md) để clone, cài đặt, kiểm tra GPU, chạy ba phương pháp và in bảng kết quả. Phần dưới mô tả chi tiết cấu hình và dữ liệu.
 
 Dùng `run.py` cho chuỗi bảy task của [Lai và cộng sự, ICML 2026](https://proceedings.mlr.press/v306/lai26h.html). Cấu hình mặc định là Qwen2.5-VL-3B-Instruct, MATC, một seed và lịch nhanh. Để kiểm tra nhanh trên đúng backbone của bảng chính, ưu tiên `--backbone 7b --profile fast`. Hãy đo tốc độ thực trước khi đặt lịch dài.
 
