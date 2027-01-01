@@ -1,0 +1,96 @@
+\documentclass[tikz,border=9bp]{standalone}
+\usepackage{amsmath,amssymb,tgheros}
+\usetikzlibrary{arrows.meta}
+\definecolor{ink}{HTML}{182B43}
+\definecolor{soft}{HTML}{52667E}
+\definecolor{pale}{HTML}{EAF1F8}
+\definecolor{blue}{HTML}{2A60A2}
+\definecolor{teal}{HTML}{006B65}
+\definecolor{mint}{HTML}{E2F3EE}
+\definecolor{red}{HTML}{B63D23}
+\definecolor{peach}{HTML}{FFDAC3}
+\definecolor{muted}{HTML}{B0C0D2}
+\newcommand{\sans}[2]{\fontencoding{T1}\fontfamily{qhv}\fontseries{#1}\fontsize{#2}{#2}\selectfont}
+\DeclareFontShape{OT1}{cmr}{m}{n}{<->cmr10}{}
+\DeclareFontShape{OML}{cmm}{m}{it}{<->cmmi10}{}
+\newcommand{\lbl}[6]{\node[text=#4,font=\sans{#5}{#3}] at (#1,#2) {#6};}
+\newcommand{\step}[5]{\node[circle,fill=#4,text=white,minimum size=28bp,font=\sans{b}{18}] at (#1,#2) {#3};
+\node[anchor=west,text=#4,font=\sans{b}{21}] at ({#1+23},#2) {#5};}
+\begin{document}
+\begin{tikzpicture}[x=1bp,y=-1bp,inner sep=0pt,outer sep=0pt,text=ink,
+arr/.style={line width=2.1bp,-{Stealth[length=9bp,width=8bp]},rounded corners=6bp},
+back/.style={line width=3.1bp,red,-{Stealth[length=11bp,width=10bp]},rounded corners=7bp}]
+% Use the visual input from Li et al., Fig. 2. The upstream PDF remains unmodified.
+\node[anchor=north west] at (0,23)
+{\includegraphics[viewport=16.24bp 263.73bp 211.72bp 386.13bp,clip,width=171bp]{prpo-source.pdf}};
+\node[align=center,font=\sans{m}{21}] at (84,206) {Add the marked\\angles at B and C.};
+% Standard VLM (Pathak, Fig. 1). Keep the four blocks and the token row.
+% The example and the rollouts supply the inputs and output in this diagram.
+\begin{scope}[overlay]
+  \clip (211,12.3) rectangle (611,265.0);
+  \node[anchor=north west] at (207,-55)
+    {\rotatebox{90}{\includegraphics[height=434.7bp]{block-view/lvlm-schematic.png}}};
+\end{scope}
+\draw[arr,ink] (174,81) -- (191,81) -- (191,241) -- (217,241);
+\draw[arr,ink] (84,239) -- (84,286) -- (514,286) -- (514,266);
+\draw[ink,line width=2.1bp,rounded corners=6bp] (605,32) -- (675,32) -- (675,153);
+\foreach \r in {68,111,154}{\draw[arr,ink] (674,\r) -- (697,\r);}
+% Rollouts and group rewards.
+\step{709}{23}{1}{ink}{Sample rollouts}
+\lbl{1092}{23}{21}{ink}{b}{Verifier}
+\foreach \y/\a/\b/\c/\r/\rc in {68/70/35/105/0/red,111/70/30/90/0/red,154/70/30/100/1/teal}{
+ \foreach \x/\t in {731/\a,786/+,841/\b,896/=,957/\c}{
+ \fill[black!4,rounded corners=5bp] ({\x-25},\y-18) rectangle ++(50,36);
+ }
+ \ifnum\y=154
+    \foreach \x in {731,841}{\fill[peach,rounded corners=5bp] ({\x-25},\y-18) rectangle ++(50,36);}
+ \fi
+ \lbl{731}{\y}{22}{ink}{m}{$\a^\circ$}
+ \lbl{786}{\y}{22}{ink}{m}{$+$}
+ \lbl{841}{\y}{22}{ink}{m}{$\b^\circ$}
+ \lbl{896}{\y}{22}{ink}{m}{$=$}
+ \lbl{957}{\y}{22}{ink}{m}{$\c^\circ$}
+ \draw[arr,soft] (991,\y) -- (1035,\y);
+ \lbl{1092}{\y}{21}{\rc}{b}{${r}=\r$}
+}
+% Sensitivity along one illustrative answer.
+\foreach \x/\h/\c in {731/31/red,786/5/muted,841/25/red,896/4/muted,957/7/muted}
+  \fill[\c,rounded corners=1bp] (\x-17,210-\h) rectangle ++(34,\h);
+\draw[soft,thin] (706,211) -- (982,211);
+\step{711}{247}{2}{red}{Image-sensitive tokens}
+\lbl{842}{285}{22}{ink}{m}{$\delta_{sk}=|\log p_{sk}(Z)-\log p_{sk}(\bar Z)|$}
+\draw[line width=1.5bp,soft,rounded corners=4bp] (1129,67) -- (1147,67) -- (1147,157) -- (1129,157);
+\draw[arr,soft] (1147,111) -- (1163,111) -- (1163,201) -- (1092,201) -- (1092,222);
+\lbl{1092}{242}{19}{ink}{b}{Advantage}
+\lbl{1092}{285}{23}{ink}{m}{$A_s$}
+% The verifier and token weights are constants during calibration.
+\draw[fill=peach!35,draw=red!60,line width=1.3bp,rounded corners=7bp] (684,323) rectangle (983,372);
+\draw[arr,red] (1092,307) -- (1092,347) -- (986,347);
+\draw[arr,red] (840,302) -- (840,321);
+\lbl{833}{347}{24}{red}{b}{$g^q_{sk}\propto -A_s\,w^q_{sk}\,\nabla_v\log p_{sk}$}
+\draw[back] (684,347) -- (640,347) -- (640,60) -- (448,60);
+\draw[back] (448,60) -- (241,60) -- (241,147);
+\draw[back] (241,147) -- (241,220);
+% The blue ticks illustrate MLP channels in the nominated visual ticket.
+\foreach \i in {0,...,8}{
+  \fill[muted,rounded corners=1.2bp] ({464+12*\i},309) rectangle ++(8,25);}
+\foreach \i in {1,4,5}{
+  \fill[blue,rounded corners=1.2bp] ({464+12*\i},309) rectangle ++(8,25);}
+\step{20}{322}{3}{red}{Backpropagate to the vision encoder}
+\lbl{167}{365}{22}{ink}{m}{Raw $\;w_{sk}^{\rm raw}=1$}
+\lbl{436}{365}{22}{ink}{m}{Visual $\;w_{sk}^{\rm vis}\propto\min(\delta_{sk},5)$}
+\draw[muted,line width=1bp] (284,348) -- (284,382);
+% Only ordinary GSPO updates are retained.
+\draw[muted,line width=1bp] (0,398) -- (1155,398);
+\step{20}{450}{4}{blue}{Rank ViT channels}
+\lbl{313}{450}{24}{ink}{m}{$\widetilde S_i^q-\widetilde C_i$}
+\draw[arr,soft] (394,450) -- (440,450);
+\lbl{562}{450}{22}{ink}{b}{Four-step gate}
+\draw[arr,soft] (682,450) -- (724,450) -- (724,429) -- (766,429);
+\draw[arr,soft] (724,450) -- (724,471) -- (766,471);
+\lbl{814}{429}{20}{teal}{b}{Pass}
+\lbl{814}{471}{20}{soft}{b}{Fail}
+\node[anchor=west,font=\sans{b}{20}] at (865,429) {Full Text + ViT ticket};
+\node[anchor=west,font=\sans{b}{20}] at (865,471) {Full Text only};
+\end{tikzpicture}
+\end{document}

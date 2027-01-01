@@ -1,0 +1,18 @@
+% Use \input{assets/matc/figure} near the start of the method.
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{assets/matc/overview.pdf}
+  \caption{\textbf{From a verified answer to a visual ticket.}
+  After Full Text warm-up, the model samples answers to the same question.
+  In the last example, reading $70^\circ$ and $30^\circ$ depends more on the image
+  than adding them. Bars below the answer show sensitivity to removing spatial detail.
+  Group rewards yield one advantage per response. The red path carries calibration
+  gradients through the decoder and frozen projector to the ViT. Raw and weighted
+  gradients score the same rollouts. The gate compares each proposed ticket (blue)
+  with continued Full Text training. All training uses ordinary GSPO.
+  Answers, rewards and sensitivities are illustrative.
+  VLM adapted from \href{https://arxiv.org/abs/2603.27960v1}{Pathak (2026, Fig.~1)}
+  and geometry input from \href{https://arxiv.org/abs/2606.08708}{Li et al. (2026, Fig.~2)},
+  both \href{https://creativecommons.org/licenses/by/4.0/}{CC BY 4.0}.}
+  \label{fig:matc-overview}
+\end{figure*}
