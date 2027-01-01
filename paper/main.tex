@@ -88,7 +88,23 @@ The timing of selection matters when a downstream module determines which upstre
 
 We consider a sequence of multimodal reasoning tasks with known training boundaries. At task $t$, the learner receives the preceding checkpoint, a dataset of image--question pairs, and a verifier. It may retain accumulated sensitivity statistics across tasks. Earlier images, questions and sampled responses are unavailable during subsequent training. At inference, a single model handles all tasks without a task identifier or a task-specific mask.
 
-Let $Z_v(I)$ denote the visual tokens delivered to the decoder for image $I$, including any intermediate visual inputs. The vision parameters $v$ determine the features passed through fixed projections. The decoder parameters $\ell$ determine the conditional distribution of each response token given $Z_v(I)$, the question $x$, and the preceding tokens. For a fixed image, write $J_\ell(Z,x)$ for expected verifier score and $D_i=\partial Z_v(I)/\partial v_i$ for the Jacobian of the visual inputs with respect to channel $i$. To first order, a displacement $u_i$ changes the score by
+Let $Z=Z_v(I)$ denote the visual tokens delivered to the decoder for image $I$, including any intermediate visual inputs. The vision parameters $v$ determine the features passed through fixed projections. Given these tokens and a question $x$, the decoder with parameters $\ell$ generates a response $y$ one token at a time,
+\[
+ \pi_\ell(y\mid x,Z)
+ = \prod_{k=1}^{|y|}\pi_\ell(y_k\mid x,y_{<k},Z).
+\]
+For a fixed image, let $r(I,x,y)$ be the verifier score. The expected score under the decoder is
+\[
+ J_\ell(Z,x)
+ = \E_{y\sim\pi_\ell(\cdot\mid x,Z)}[r(I,x,y)].
+\]
+
+How does an update to a single visual channel affect this score? Let $v_i$ denote the parameters of channel $i$. A displacement $u_i$ changes the visual inputs to first order by
+\[
+ \Delta Z \simeq D_i u_i,
+ \qquad D_i=\frac{\partial Z_v(I)}{\partial v_i}.
+\]
+The corresponding change in expected score is
 \begin{equation}
  \Delta J_\ell \simeq
  \underbrace{\big(\nabla_Z J_\ell(Z,x)\big)^\top}_{\text{question-dependent}}

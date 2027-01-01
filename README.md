@@ -22,7 +22,7 @@ Tuy nhiên, dù phần Vision đã được pretrain và align tốt với ngôn
 
 ## 2. Phương pháp đề xuất — MATC (Modality-Aware Ticket Calibration)
 
-![MATC lấy mẫu rollout, xác định token nhạy với ảnh, lan truyền ngược về ViT rồi xếp hạng các kênh và kiểm định ticket](paper/assets/matc/overview.png)
+![MATC lấy mẫu rollout, xác định token nhạy với ảnh, lan truyền ngược về ViT rồi xếp hạng các kênh và kiểm định ticket](paper/figures/overview.png)
 
 Nếu LLM chưa biết cách đọc những gì ViT đã nhìn thấy thì cứ để LLM học trước. Trong 15% số bước đầu mỗi task, ta khóa ViT và train toàn bộ LLM trên cả ảnh lẫn câu hỏi. Đây là các bước train thật của task.
 
